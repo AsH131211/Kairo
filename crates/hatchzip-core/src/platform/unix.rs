@@ -1,0 +1,682 @@
+//! Shared by Linux, Android and macOS.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::SystemTime;
+
+#[cfg(feature = "rar")]
+pub(crate) fn decode_rar_path(name: &[unrar_ng_sys::WCHAR]) -> Option<String> {
+	name.iter().map(|&c| char::from_u32(c as u32)).collect()
+}
+
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+	match (fs::metadata(a), fs::metadata(b)) {
+		(Ok(a), Ok(b)) => a.dev() == b.dev(),
+		_ => false,
+	}
+}
+
+/// Opens the archive for writing and makes sure no other HatchZip run has it.
+/// The lock is advisory, so it never gets in the way of our own readers.
+#[cfg(not(target_os = "android"))]
+pub fn open_exclusive(path: &Path) -> io::Result<super::Exclusive> {
+	let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+	match file.try_lock() {
+		Ok(()) => Ok(file.into()),
+		Err(fs::TryLockError::WouldBlock) => Err(io::ErrorKind::WouldBlock.into()),
+		Err(fs::TryLockError::Error(e)) => Err(e),
+	}
+}
+
+/// Creates `path` for reading and writing, failing if anything is already
+/// there. `O_EXCL` alone refuses a link at `path`; `O_NOFOLLOW` says so
+/// twice, so no change elsewhere can make this write through one.
+pub fn create_new_no_follow(path: &Path) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt;
+	fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create_new(true)
+		.custom_flags(libc::O_NOFOLLOW)
+		.open(path)
+}
+
+/// Opens an existing regular file for reading and writing, failing if
+/// `path` is a link or anything but a file.
+pub fn open_existing_no_follow(path: &Path) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt;
+	let file = fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.custom_flags(libc::O_NOFOLLOW)
+		.open(path)?;
+	if !file.metadata()?.is_file() {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"it is not a regular file",
+		));
+	}
+	Ok(file)
+}
+
+/// Opens an existing regular file for reading only, failing if `path` is a
+/// link or anything but a file, so a link swapped in after the folder was
+/// listed is never read through.
+pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt;
+	let file = fs::OpenOptions::new()
+		.read(true)
+		// A FIFO swapped in would otherwise block the open until a writer came.
+		.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+		.open(path)?;
+	if !file.metadata()?.is_file() {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"it is not a regular file",
+		));
+	}
+	Ok(file)
+}
+
+/// Opens a file pack is about to read and then remove. Unix has no way to
+/// keep other programs from writing to it meanwhile, so this is
+/// [`open_read_no_follow`]; pack compares the file's identity instead.
+pub fn open_source(path: &Path) -> io::Result<File> {
+	open_read_no_follow(path)
+}
+
+fn identity_of(meta: &fs::Metadata) -> super::Identity {
+	super::Identity {
+		size: meta.len(),
+		mtime: (meta.mtime(), meta.mtime_nsec() as u32),
+		ctime: (meta.ctime(), meta.ctime_nsec() as u32),
+		file: meta.ino(),
+		volume: meta.dev(),
+	}
+}
+
+/// The identity of an open file.
+pub fn file_identity(file: &File) -> io::Result<super::Identity> {
+	file.metadata().map(|m| identity_of(&m))
+}
+
+/// The identity of whatever is at `path`, a link itself and never what it
+/// points to.
+pub fn path_identity(path: &Path) -> io::Result<super::Identity> {
+	fs::symlink_metadata(path).map(|m| identity_of(&m))
+}
+
+/// [`path_identity`] from metadata already read without following a link.
+pub fn meta_identity(_path: &Path, meta: &fs::Metadata) -> io::Result<super::Identity> {
+	Ok(identity_of(meta))
+}
+
+/// How many names a regular file has, from metadata already read.
+pub fn names(_path: &Path, meta: &fs::Metadata) -> io::Result<u64> {
+	Ok(meta.nlink())
+}
+
+/// Whether the file belongs to someone other than whoever runs this, in
+/// which case extraction gives it back to the wrong owner.
+pub fn foreign_owner(meta: &fs::Metadata) -> bool {
+	// SAFETY: reads the process's own user ID.
+	meta.uid() != unsafe { libc::geteuid() }
+}
+
+/// Whether every user of the computer may read the file, which a password
+/// file must not allow.
+pub fn others_can_read(meta: &fs::Metadata) -> bool {
+	meta.mode() & 0o004 != 0
+}
+
+/// Extraction makes symbolic links again here, so a link packed and removed
+/// comes back as a link.
+pub const LINKS_COME_BACK: bool = true;
+
+/// The names of the extended attributes of the item at `path`, a link's own
+/// and never its target's. Empty where the file system has none.
+pub fn xattr_names(
+	path: &Path,
+	list: fn(*const libc::c_char, *mut libc::c_char, usize) -> isize,
+) -> io::Result<Vec<String>> {
+	let c = c_path(path)?;
+	loop {
+		// A null buffer of length zero asks for the size needed.
+		let need = list(c.as_ptr(), std::ptr::null_mut(), 0);
+		if need < 0 {
+			let e = io::Error::last_os_error();
+			return match e.raw_os_error() {
+				// The file system keeps no attributes, or not for this kind
+				// of file.
+				Some(libc::ENOTSUP | libc::EPERM) => Ok(Vec::new()),
+				_ => Err(e),
+			};
+		}
+		if need == 0 {
+			return Ok(Vec::new());
+		}
+		let mut buf = vec![0u8; need as usize];
+		let got = list(c.as_ptr(), buf.as_mut_ptr().cast(), buf.len());
+		if got < 0 {
+			// The list grew between the two calls.
+			if io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) {
+				continue;
+			}
+			return Err(io::Error::last_os_error());
+		}
+		buf.truncate(got as usize);
+		return Ok(
+			buf
+				.split(|b| *b == 0)
+				.filter(|n| !n.is_empty())
+				.map(|n| String::from_utf8_lossy(n).into_owned())
+				.collect(),
+		);
+	}
+}
+
+/// "extended attributes (a, b and 2 more)", for a refusal.
+pub fn describe_xattrs(names: &[String]) -> String {
+	let shown: Vec<&str> = names.iter().take(2).map(String::as_str).collect();
+	let more = match names.len() - shown.len() {
+		0 => String::new(),
+		n => format!(" and {n} more"),
+	};
+	format!("extended attributes ({}{more})", shown.join(", "))
+}
+
+/// Opens an existing folder to set its mode and time, failing if `path` is
+/// a link or anything but a folder.
+pub fn open_folder_no_follow(path: &Path) -> io::Result<File> {
+	use std::os::unix::fs::OpenOptionsExt;
+	fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+		.open(path)
+}
+
+/// Locks here are advisory, so a read never fails because of one.
+pub fn is_locked(_e: &io::Error) -> bool {
+	false
+}
+
+/// Opens a file a run wrote, to read it back before its archive bytes are
+/// freed. Nothing here refuses an open because another program has the file
+/// open too, so there is nothing to wait for.
+pub fn read_back_open(path: &Path) -> io::Result<File> {
+	open_read_no_follow(path)
+}
+
+/// Opens a finished file by its name to flush it. No other program can
+/// keep it from being opened here.
+pub fn flush_open(path: &Path) -> io::Result<File> {
+	open_existing_no_follow(path)
+}
+
+/// One read of a file opened by [`read_back_open`].
+pub fn read_back_read(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+	use std::io::Read;
+	file.read(buf)
+}
+
+/// Why a file a run wrote could not be opened or read again. These systems
+/// have no error of their own for a scanner's refusal, so all that can be
+/// told is a file that went between being looked at and being opened.
+pub fn unread_cause(e: &io::Error) -> super::Unread {
+	match e.kind() {
+		io::ErrorKind::NotFound => super::Unread::Removed,
+		_ => super::Unread::Other,
+	}
+}
+
+/// Whether a file given this mode from an archive, as [`apply_mode`] sets
+/// it, can't be opened for reading by its owner.
+pub fn mode_hides(mode: Option<u32>) -> bool {
+	mode.is_some_and(|m| m & 0o400 == 0)
+}
+
+/// Gives the owner read and write access to a file that already has its
+/// mode from the archive, so a run that stopped before committing it can
+/// take it back and go on writing; finishing the file sets the mode again.
+/// The caller has just checked that `path` is no link.
+pub fn unlock_file(path: &Path) -> io::Result<()> {
+	let mode = fs::symlink_metadata(path)?.permissions().mode();
+	if mode & 0o600 == 0o600 {
+		return Ok(());
+	}
+	fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777 | 0o600))
+}
+
+/// Gives the owner read and write access to the regular file at `path`
+/// without following a link there, and returns the mode it had, for
+/// [`set_mode_no_follow`] to put back, or `None` if nothing changed. A file
+/// whose mode lets its owner do nothing cannot be opened to change it
+/// through a handle, so the change goes by name, with `AT_SYMLINK_NOFOLLOW`.
+pub fn unlock_file_no_follow(path: &Path) -> io::Result<Option<u32>> {
+	let meta = fs::symlink_metadata(path)?;
+	if !meta.is_file() {
+		return Err(io::Error::new(
+			io::ErrorKind::InvalidInput,
+			"not a regular file",
+		));
+	}
+	let mode = meta.permissions().mode() & 0o7777;
+	if mode & 0o600 == 0o600 {
+		return Ok(None);
+	}
+	set_mode_no_follow(path, mode & 0o777 | 0o600)?;
+	Ok(Some(mode))
+}
+
+/// Sets the mode of `path` itself, never of what a link there points at.
+pub fn set_mode_no_follow(path: &Path, mode: u32) -> io::Result<()> {
+	let c = c_path(path)?;
+	// SAFETY: `c` is a NUL-terminated path that outlives the call.
+	let done = unsafe {
+		libc::fchmodat(
+			libc::AT_FDCWD,
+			c.as_ptr(),
+			mode as libc::mode_t,
+			libc::AT_SYMLINK_NOFOLLOW,
+		)
+	};
+	if done == 0 {
+		return Ok(());
+	}
+	let e = io::Error::last_os_error();
+	// A C library before glibc 2.32 cannot set a mode without following a
+	// link at all. Only a regular file is ever passed here, so it is set
+	// after checking the name is still no link. The two codes are one on
+	// Linux and two on macOS.
+	let unsupported = e
+		.raw_os_error()
+		.is_some_and(|code| code == libc::ENOTSUP || code == libc::EOPNOTSUPP);
+	if unsupported && fs::symlink_metadata(path)?.is_file() {
+		return fs::set_permissions(path, fs::Permissions::from_mode(mode));
+	}
+	Err(e)
+}
+
+/// Gives the owner full access to a folder that an earlier, interrupted run
+/// already set, so it can be opened and looked into to be set again. The
+/// caller has just checked that `path` is no link.
+pub fn unlock_folder(path: &Path) -> io::Result<()> {
+	let mode = fs::symlink_metadata(path)?.permissions().mode();
+	if mode & 0o700 == 0o700 {
+		return Ok(());
+	}
+	fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777 | 0o700))
+}
+
+/// Bytes the file really occupies on disk. Punching a hole lowers it while
+/// the length stays the same.
+pub fn allocated_bytes(path: &Path) -> io::Result<u64> {
+	Ok(fs::metadata(path)?.blocks() * 512)
+}
+
+/// `ftruncate` gives the space back before it returns on the filesystems
+/// HatchZip runs on.
+pub fn set_len_now(file: &File, len: u64) -> io::Result<()> {
+	file.set_len(len)
+}
+
+/// Reads at `offset` without the file's position, so threads can share one
+/// handle on the archive.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+	std::os::unix::fs::FileExt::read_at(file, buf, offset)
+}
+
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+	std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+
+pub fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+	std::os::unix::fs::FileExt::write_all_at(file, buf, offset)
+}
+
+/// The moment a wall-clock time names in the local zone, with the offset in
+/// effect at that date rather than today's.
+pub fn local_time(
+	year: u16,
+	month: u8,
+	day: u8,
+	hour: u8,
+	minute: u8,
+	second: u8,
+) -> Option<SystemTime> {
+	// SAFETY: all zeros is a valid `tm`: integers, and a zone name pointer
+	// that may be null.
+	let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+	tm.tm_year = i32::from(year) - 1900;
+	tm.tm_mon = i32::from(month) - 1;
+	tm.tm_mday = day.into();
+	tm.tm_hour = hour.into();
+	tm.tm_min = minute.into();
+	tm.tm_sec = second.into();
+	// Have mktime work out whether daylight saving applied at that date.
+	tm.tm_isdst = -1;
+	// SAFETY: `tm` is valid and only used for this call.
+	match unsafe { libc::mktime(&mut tm) } {
+		// A failure, since a ZIP time can't be the second before 1970.
+		-1 => None,
+		// `time_t` is 32 bits on some systems.
+		#[allow(clippy::unnecessary_cast)]
+		secs => crate::fsutil::from_epoch_secs(secs as i64),
+	}
+}
+
+/// How many names the file has on its filesystem.
+pub fn link_count(path: &Path) -> io::Result<u64> {
+	Ok(fs::metadata(path)?.nlink())
+}
+
+pub(crate) fn file_link_count(file: &File) -> io::Result<u64> {
+	Ok(file.metadata()?.nlink())
+}
+
+pub(crate) fn file_id(file: &File) -> io::Result<super::FileId> {
+	// Device numbers identify mounts and can change after reconnecting a drive.
+	Ok([0, file.metadata()?.ino()])
+}
+
+/// Unix filesystems take any name without `/` or NUL, which path parsing
+/// already rules out, up to 255 bytes. A file is first written under its
+/// name plus `.hatchzip-part`, so that has to fit too.
+#[cfg(not(target_os = "android"))]
+pub fn name_problem(name: &str) -> Option<&'static str> {
+	if super::android_rules_forced() {
+		return android_name_problem(name);
+	}
+	if name.len() > 255 - ".hatchzip-part".len() {
+		return Some("the name is longer than this file system allows");
+	}
+	None
+}
+
+/// The Unix rule plus what Android's shared storage refuses on top: the
+/// characters `: ? * " | \` fail with `EPERM`, and a name ending in a dot is
+/// created and then can be neither listed nor deleted. Trailing spaces, `<`
+/// and `>` are not probed on a device yet, so they pass.
+pub fn android_name_problem(name: &str) -> Option<&'static str> {
+	if name.len() > 255 - ".hatchzip-part".len() {
+		return Some("the name is longer than this file system allows");
+	}
+	if name.contains([':', '?', '*', '"', '|', '\\']) {
+		return Some("Android's shared storage does not allow : ? * \" | or \\ in a name");
+	}
+	if name.ends_with('.') {
+		return Some("Android's shared storage cannot hold a name that ends in a dot");
+	}
+	None
+}
+
+/// Whether a symbolic link can be made where the output goes. Shared storage
+/// on Android cannot hold one.
+#[cfg(not(target_os = "android"))]
+pub const SYMLINKS: bool = true;
+
+/// How long `path` is, in the units [`MAX_PATH_LEN`](super::MAX_PATH_LEN)
+/// counts: bytes on Unix.
+pub fn path_len(path: &Path) -> usize {
+	path.as_os_str().len()
+}
+
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+	File::open(dir)?.sync_all()
+}
+
+/// Never recreate setuid, setgid or sticky bits from an archive.
+pub fn apply_mode(file: &File, mode: Option<u32>) -> io::Result<()> {
+	match mode {
+		Some(mode) => file.set_permissions(fs::Permissions::from_mode(mode & 0o777)),
+		None => Ok(()),
+	}
+}
+
+pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
+	match fs::symlink_metadata(link) {
+		Ok(_) => fs::remove_file(link)?,
+		Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+		Err(e) => return Err(e),
+	}
+	std::os::unix::fs::symlink(target, link)
+}
+
+/// Removes the file or link `name` (components joined by `/`) below `root`
+/// if it is still what `compared` describes. Every folder on the way is
+/// opened in turn without following a link, and the check and the removal
+/// both go through the last one's handle, so a link put in a folder's
+/// place meanwhile leads nowhere else. Between the check and the removal
+/// nothing holds the name: a file put there in that instant would go.
+pub fn remove_same(root: &Path, name: &str, compared: &super::Identity) -> io::Result<bool> {
+	use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+	use std::os::unix::fs::OpenOptionsExt;
+
+	let (dirs, last) = match name.rsplit_once('/') {
+		Some((dirs, last)) => (dirs, last),
+		None => ("", name),
+	};
+	let mut dir: OwnedFd = fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+		.open(root)?
+		.into();
+	for part in dirs.split('/').filter(|p| !p.is_empty()) {
+		let part = std::ffi::CString::new(part).map_err(|_| io::ErrorKind::InvalidInput)?;
+		// SAFETY: `dir` is open and the name is terminated.
+		let next = unsafe {
+			libc::openat(
+				dir.as_raw_fd(),
+				part.as_ptr(),
+				libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+			)
+		};
+		if next < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: a descriptor just opened, owned by nothing else.
+		dir = unsafe { OwnedFd::from_raw_fd(next) };
+	}
+	let last = std::ffi::CString::new(last).map_err(|_| io::ErrorKind::InvalidInput)?;
+	// SAFETY: all zeros is a valid `stat`, which the call fills.
+	let mut st: libc::stat = unsafe { std::mem::zeroed() };
+	// SAFETY: `dir` is open, the name is terminated and `st` is a local.
+	if unsafe {
+		libc::fstatat(
+			dir.as_raw_fd(),
+			last.as_ptr(),
+			&mut st,
+			libc::AT_SYMLINK_NOFOLLOW,
+		)
+	} != 0
+	{
+		return Err(io::Error::last_os_error());
+	}
+	// Every field is an integer of some width, which differs by system.
+	#[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+	let now = super::Identity {
+		size: st.st_size as u64,
+		mtime: (st.st_mtime as i64, st.st_mtime_nsec as u32),
+		ctime: (st.st_ctime as i64, st.st_ctime_nsec as u32),
+		file: st.st_ino as u64,
+		volume: st.st_dev as u64,
+	};
+	if now != *compared {
+		return Ok(false);
+	}
+	// SAFETY: as above. Without `AT_REMOVEDIR` a folder is never removed.
+	if unsafe { libc::unlinkat(dir.as_raw_fd(), last.as_ptr(), 0) } != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(true)
+}
+
+/// Flushes a file that was just renamed into place. The flush of its
+/// folder, which [`crate::fsutil::write_atomic`] does, is what makes a
+/// rename durable here, so there is nothing more to do.
+pub fn flush_renamed(_path: &Path) -> io::Result<()> {
+	Ok(())
+}
+
+/// Renames `from` to `to`, replacing what is at `to` like `fs::rename`.
+/// The folder flush the callers run is what makes the new name durable
+/// here, so `flush` changes nothing.
+pub fn rename_flushed(from: &Path, to: &Path, _flush: bool) -> io::Result<()> {
+	fs::rename(from, to)
+}
+
+/// Whether the journal save on `dir`'s volume also orders an earlier rename
+/// there. Unix folders are flushed after the renames, so the skip is unused.
+pub fn journal_save_orders_renames(_dir: &Path) -> bool {
+	true
+}
+
+/// Makes a symbolic link where nothing is, failing with `AlreadyExists`
+/// where something is.
+pub fn create_symlink_new(link: &Path, target: &Path) -> io::Result<()> {
+	std::os::unix::fs::symlink(target, link)
+}
+
+/// Whether the symlink at `path` is one this run made, pointing at
+/// `target` as the archive names it.
+pub fn symlink_is_ours(path: &Path, target: &Path) -> bool {
+	fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
+		&& fs::read_link(path).is_ok_and(|t| t == target)
+}
+
+/// Whether two paths name one file, as a hard link and its target do.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+	use std::os::unix::fs::MetadataExt;
+	let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+	id(a).is_some_and(|x| Some(x) == id(b))
+}
+
+/// A moment as local wall-clock time: year, month, day, hour, minute and
+/// second, as a ZIP entry's MS-DOS time records it.
+// `time_t` is 32 bits on some systems.
+#[allow(clippy::unnecessary_cast)]
+pub fn local_parts(t: SystemTime) -> Option<(u16, u8, u8, u8, u8, u8)> {
+	let secs = crate::fsutil::epoch_secs(t)? as libc::time_t;
+	// SAFETY: all zeros is a valid `tm`, as above.
+	let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+	// SAFETY: both pointers are to locals; `localtime_r` keeps neither.
+	if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+		return None;
+	}
+	Some((
+		u16::try_from(tm.tm_year + 1900).ok()?,
+		u8::try_from(tm.tm_mon + 1).ok()?,
+		u8::try_from(tm.tm_mday).ok()?,
+		u8::try_from(tm.tm_hour).ok()?,
+		u8::try_from(tm.tm_min).ok()?,
+		// A leap second reads as 60.
+		u8::try_from(tm.tm_sec.min(59)).ok()?,
+	))
+}
+
+/// The Unix mode a ZIP entry records for a file, type bits included.
+pub fn zip_mode(meta: &fs::Metadata) -> u32 {
+	meta.mode()
+}
+
+/// The device a file is on, to tell a mount point inside a folder.
+pub fn device(meta: &fs::Metadata) -> Option<u64> {
+	Some(meta.dev())
+}
+
+/// A link target as a ZIP entry stores it. Unix paths already use `/`.
+pub fn zip_link_target(target: &Path) -> Option<String> {
+	target.to_str().map(str::to_owned)
+}
+
+/// A path as the C calls take it.
+pub fn c_path(path: &Path) -> io::Result<std::ffi::CString> {
+	use std::os::unix::ffi::OsStrExt;
+	std::ffi::CString::new(path.as_os_str().as_bytes())
+		.map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL byte"))
+}
+
+/// Renames `from` to `to` only if nothing is at `to`, on a file system that
+/// has no rename that refuses to replace. A hard link fails when `to`
+/// exists, so it does the job where hard links work. Without them (FAT,
+/// exFAT), only a check just before the rename is left.
+pub fn rename_no_replace_fallback(from: &Path, to: &Path) -> io::Result<()> {
+	match fs::hard_link(from, to) {
+		Ok(()) => {
+			// The archive is complete under its name either way; a second
+			// name left behind is a leftover the next run removes.
+			let _ = fs::remove_file(from);
+			return Ok(());
+		}
+		Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+		Err(_) => {}
+	}
+	if fs::symlink_metadata(to).is_ok() {
+		return Err(io::ErrorKind::AlreadyExists.into());
+	}
+	fs::rename(from, to)
+}
+
+/// Folders below the home folder that pack refuses to take whole, and the
+/// home folder itself.
+pub fn home_folders(extra: &[&str]) -> Vec<std::path::PathBuf> {
+	let Some(home) = std::env::home_dir() else {
+		return Vec::new();
+	};
+	let mut all: Vec<_> = extra.iter().map(|e| home.join(e)).collect();
+	all.push(home);
+	all
+}
+
+/// Makes a real link at `link` to the folder `target`, for tests.
+#[cfg(test)]
+pub fn link_folder(link: &Path, target: &Path) -> io::Result<()> {
+	std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn android_refuses_what_its_storage_cannot_create() {
+		for name in ["a:b", "a?", "*", "say \"hi\"", "a|b", "a\\b", "dots."] {
+			assert!(android_name_problem(name).is_some(), "{name} accepted");
+		}
+		for name in ["a.txt", ".hidden", "a b", "a<b>", "caf\u{e9}"] {
+			assert!(android_name_problem(name).is_none(), "{name} refused");
+		}
+		assert!(android_name_problem(&"a".repeat(300)).is_some());
+		// Only the length rule applies unless Android's are asked for.
+		#[cfg(not(target_os = "android"))]
+		assert!(name_problem("a:b").is_none() || super::super::android_rules_forced());
+	}
+
+	/// Neither helper reaches a file through a link, and creating never
+	/// replaces what is already there.
+	#[test]
+	fn links_and_existing_files_are_never_followed_or_replaced() {
+		let dir = std::env::temp_dir().join(format!("hatchzip-nofollow-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("file");
+		fs::write(&file, b"kept").unwrap();
+		let link = dir.join("link");
+		std::os::unix::fs::symlink(&file, &link).unwrap();
+		let dangling = dir.join("dangling");
+		std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).unwrap();
+
+		for p in [&file, &link, &dangling] {
+			let e = create_new_no_follow(p).unwrap_err();
+			assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{}", p.display());
+		}
+		assert!(!dir.join("nowhere").exists());
+		assert!(open_existing_no_follow(&link).is_err());
+		assert!(open_existing_no_follow(&dir).is_err());
+		assert!(open_existing_no_follow(&file).is_ok());
+		assert_eq!(fs::read(&file).unwrap(), b"kept");
+		assert!(create_new_no_follow(&dir.join("new")).is_ok());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+}

@@ -1,0 +1,409 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+
+use crate::platform;
+
+pub fn available_space(path: &Path) -> Result<u64> {
+	// Lets the test suite put a disk exactly between two plans. Release
+	// builds ignore it.
+	if cfg!(debug_assertions)
+		&& let Some(free) = std::env::var("HATCHZIP_FREE")
+			.ok()
+			.and_then(|v| v.parse().ok())
+	{
+		return Ok(free);
+	}
+	// The same, read from a file each time, so a test can free space while
+	// a run waits for it.
+	if cfg!(debug_assertions)
+		&& let Some(free) = std::env::var_os("HATCHZIP_FREE_FILE")
+			.and_then(|p| fs::read_to_string(p).ok())
+			.and_then(|v| v.trim().parse().ok())
+	{
+		return Ok(free);
+	}
+	let probe = existing_ancestor(path);
+	platform::available_space(&probe)
+		.with_context(|| format!("reading free space of {}", probe.display()))
+}
+
+pub fn same_filesystem(a: &Path, b: &Path) -> bool {
+	platform::same_filesystem(&existing_ancestor(a), &existing_ancestor(b))
+}
+
+/// A name as a filesystem that folds names may see it: decomposed, with full
+/// case folding (`ß` and `SS`, `ſ` and `s`, `ﬁ` and `fi`, the Kelvin sign and
+/// `k`), and decomposed again, since folding can produce new combinations.
+/// Two names with the same key may be one file on APFS, HFS+, NTFS, or an
+/// ext4, f2fs or tmpfs folder with the casefold flag. It errs towards
+/// matching: a pair that only some filesystems fold still matches, so it is
+/// refused wherever names aren't known to be kept apart.
+pub fn fold_name(name: &str) -> String {
+	use unicode_normalization::UnicodeNormalization;
+	let folded: String = name
+		.nfd()
+		.flat_map(char::to_uppercase)
+		.flat_map(char::to_lowercase)
+		.collect();
+	folded.nfd().collect()
+}
+
+/// Whether two absolute paths name the same location. Both are resolved
+/// against the disk with their folder canonicalized and the last name kept
+/// as written, so a link at the last name is never followed and a name that
+/// is not there yet is compared as said.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+	platform::path_key(a) == platform::path_key(b)
+}
+
+/// The output folder may not exist yet, so ask about the nearest parent that
+/// does.
+pub fn existing_ancestor(path: &Path) -> PathBuf {
+	let mut p = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+	while !p.exists() {
+		if !p.pop() {
+			return PathBuf::from(".");
+		}
+	}
+	p
+}
+
+/// Write `bytes` to `path` so that after a crash the file holds either the
+/// old contents or the new ones, never a mix.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+	// `game.zip.hatchzip.tmp`: every file its own temporary name, under its
+	// own. Swapping the extension gave the journal and the saved tail the
+	// same one, `game.zip.tmp`, a name that may well be someone else's.
+	let mut tmp = path.as_os_str().to_owned();
+	tmp.push(".tmp");
+	let tmp = PathBuf::from(tmp);
+	// Left by a crash, or put there by someone else. Removing a link
+	// removes only the link.
+	if let Err(e) = fs::remove_file(&tmp)
+		&& e.kind() != std::io::ErrorKind::NotFound
+	{
+		return Err(e).with_context(|| format!("removing {}", tmp.display()));
+	}
+	{
+		let mut f = platform::create_new_no_follow(&tmp)
+			.with_context(|| format!("creating {}", tmp.display()))?;
+		f.write_all(bytes)?;
+		f.sync_all()?;
+	}
+	// The data is flushed above; the rename publishes it. On Windows it
+	// flushes the new name, since the file may be the output choice
+	// recorded in the profile folder, on another volume from the archive
+	// that is about to be cut.
+	platform::rename_flushed(&tmp, path, true)
+		.with_context(|| format!("replacing {}", path.display()))?;
+	sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+
+pub fn sync_dir(dir: &Path) -> Result<()> {
+	let dir = if dir.as_os_str().is_empty() {
+		Path::new(".")
+	} else {
+		dir
+	};
+	platform::sync_dir(dir).with_context(|| format!("syncing directory {}", dir.display()))
+}
+
+/// [`sync_dir`] for a folder of a batch extracted into `out`. Where the
+/// system flushes a batch's files and folders together, the folder is
+/// durable only once `platform::sync_batch(out)` has returned as well.
+pub fn stage_dir(dir: &Path, out: &Path) -> Result<()> {
+	platform::stage_dir(dir, out).with_context(|| format!("syncing directory {}", dir.display()))
+}
+
+/// Whether punching holes in files in `dir` really gives space back. The
+/// answer depends on the filesystem, and a call can succeed without freeing
+/// anything (NTFS on a file not marked sparse), so it is tried on a scratch
+/// file and measured rather than assumed. The verdict is logged on debug
+/// builds: turning in-place freeing off silently was exactly what made the
+/// macOS punch flake in the TODO undiagnosable.
+pub fn can_punch(dir: &Path) -> bool {
+	let probe = dir.join(format!(".hatchzip-probe-{}", std::process::id()));
+	let verdict = punch_probe(&probe);
+	let _ = fs::remove_file(&probe);
+	if cfg!(debug_assertions) {
+		eprintln!(
+			"hatchzip: punch probe in {}: {}",
+			dir.display(),
+			verdict.describe()
+		);
+	}
+	matches!(verdict, Probe::Freed { .. })
+}
+
+/// What the scratch-file punch did, kept apart because the causes need
+/// different answers: a refusal is the filesystem saying it cannot punch at
+/// all, a punch that succeeds without the allocation dropping means the space
+/// is held (by a snapshot, or a clone) or reported late, and a failing call
+/// is an error in our own probe.
+enum Probe {
+	Freed { before: u64, after: u64 },
+	Refused,
+	NotFreed { before: u64, after: u64, len: u64 },
+	Failed(std::io::Error),
+}
+
+impl Probe {
+	fn describe(&self) -> String {
+		match self {
+			Probe::Freed { before, after } => {
+				format!("ok, freed {} of {} bytes", before - after, before)
+			}
+			Probe::Refused => "refused: the filesystem will not punch".into(),
+			Probe::NotFreed { before, after, len } => format!(
+				"the punch ran but {after} of {before} bytes are still allocated \
+                 (length {len}): the space is held or reported late"
+			),
+			Probe::Failed(e) => format!("the probe itself failed: {e}"),
+		}
+	}
+}
+
+fn punch_probe(path: &Path) -> Probe {
+	const LEN: u64 = 1 << 20;
+	let mut f = match fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create_new(true)
+		.open(path)
+	{
+		Ok(f) => f,
+		Err(e) => return Probe::Failed(e),
+	};
+	// Noise, because btrfs, ZFS and NTFS compress zeros or repeats into
+	// almost nothing, and then there would be nothing to see freed.
+	let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+	let noise: Vec<u8> = (0..LEN)
+		.map(|_| {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			x as u8
+		})
+		.collect();
+	if let Err(e) = f.write_all(&noise) {
+		return Probe::Failed(e);
+	}
+	if let Err(e) = f.sync_all() {
+		return Probe::Failed(e);
+	}
+	let before = match platform::allocated_bytes(path) {
+		Ok(b) => b,
+		Err(e) => return Probe::Failed(e),
+	};
+	match platform::punch_hole(&f, 0, LEN) {
+		Ok(true) => {}
+		Ok(false) => return Probe::Refused,
+		Err(e) => return Probe::Failed(e),
+	}
+	if let Err(e) = f.sync_all() {
+		return Probe::Failed(e);
+	}
+	let after = match platform::allocated_bytes(path) {
+		Ok(a) => a,
+		Err(e) => return Probe::Failed(e),
+	};
+	let len = match f.metadata() {
+		Ok(m) => m.len(),
+		Err(e) => return Probe::Failed(e),
+	};
+	if len == LEN && after + LEN / 2 <= before {
+		Probe::Freed { before, after }
+	} else {
+		Probe::NotFreed { before, after, len }
+	}
+}
+
+/// ZIP stores local wall-clock time with no zone. It is read in the local
+/// zone, as unzip, 7-Zip, bsdtar, Windows Explorer and macOS Archive Utility
+/// do.
+pub fn zip_time(dt: zip::DateTime) -> Option<SystemTime> {
+	if !(1..=12).contains(&dt.month()) || !(1..=31).contains(&dt.day()) {
+		return None;
+	}
+	platform::local_time(
+		dt.year(),
+		dt.month(),
+		dt.day(),
+		dt.hour(),
+		dt.minute(),
+		dt.second(),
+	)
+}
+
+/// Seconds from 1970, negative before it.
+pub fn epoch_secs(t: SystemTime) -> Option<i64> {
+	match t.duration_since(UNIX_EPOCH) {
+		Ok(d) => i64::try_from(d.as_secs()).ok(),
+		// Whole seconds, rounding down, as a tar header stores them.
+		Err(e) => {
+			let d = e.duration();
+			let secs = d.as_secs() + u64::from(d.subsec_nanos() > 0);
+			i64::try_from(secs).ok().map(|s| -s)
+		}
+	}
+}
+
+/// The time `secs` seconds from 1970, or `None` when the system can't
+/// represent it.
+pub fn from_epoch_secs(secs: i64) -> Option<SystemTime> {
+	let d = Duration::from_secs(secs.unsigned_abs());
+	if secs < 0 {
+		UNIX_EPOCH.checked_sub(d)
+	} else {
+		UNIX_EPOCH.checked_add(d)
+	}
+}
+
+/// The time a Windows FILETIME names: 100 ns ticks since 1601, with 0 for
+/// unset. `None` for that, or when the system can't represent the time.
+pub fn from_filetime(ticks: u64) -> Option<SystemTime> {
+	const TICKS_PER_SEC: u64 = 10_000_000;
+	const SECS_FROM_1601_TO_1970: i64 = 11_644_473_600;
+	if ticks == 0 {
+		return None;
+	}
+	let secs = i64::try_from(ticks / TICKS_PER_SEC).ok()? - SECS_FROM_1601_TO_1970;
+	let nanos = (ticks % TICKS_PER_SEC) * 100;
+	from_epoch_secs(secs)?.checked_add(Duration::from_nanos(nanos))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn names_fold_as_filesystems_fold_them() {
+		let same = |a: &str, b: &str| fold_name(a) == fold_name(b);
+		assert!(same("Makefile", "makefile"));
+		assert!(same("stra\u{df}e", "STRASSE"));
+		assert!(same("\u{17f}", "S"));
+		assert!(same("\u{3c3}", "\u{3c2}"));
+		assert!(same("\u{fb01}", "FI"));
+		assert!(same("\u{212a}", "k"));
+		assert!(same("caf\u{e9}", "CAFE\u{301}"));
+		assert!(!same("a", "b"));
+		assert!(!same("\u{65e5}", "\u{4e2d}"));
+	}
+
+	/// Only that the conversion works on this system at all: whatever the
+	/// zone here, a local time is within 14 hours of the same clock reading
+	/// in UTC, so reading it as UTC would pass too. The offsets are tested
+	/// end to end, where a test can set the zone, which is not on Windows.
+	#[test]
+	fn zip_times_are_read_in_a_time_zone() {
+		let noon = UNIX_EPOCH + Duration::from_secs(1_592_222_400); // 2020-06-15 12:00:00 UTC
+		let dt = zip::DateTime::from_date_and_time(2020, 6, 15, 12, 0, 0).unwrap();
+		let t = zip_time(dt).unwrap();
+		let apart = t.duration_since(noon).or_else(|_| noon.duration_since(t));
+		assert!(apart.unwrap() <= Duration::from_secs(14 * 3600));
+	}
+
+	#[test]
+	fn filetimes_count_from_1601() {
+		assert_eq!(from_filetime(0), None);
+		assert_eq!(from_filetime(116_444_736_000_000_000), Some(UNIX_EPOCH));
+		assert_eq!(
+			from_filetime(116_444_736_000_000_001),
+			Some(UNIX_EPOCH + Duration::from_nanos(100))
+		);
+		assert_eq!(
+			from_filetime(116_444_735_990_000_000),
+			UNIX_EPOCH.checked_sub(Duration::from_secs(1))
+		);
+	}
+
+	/// A resume point keeps a time before 1970, as a .tar.gz stores it.
+	#[test]
+	fn times_before_1970_round_trip_through_seconds() {
+		for secs in [-152_391_233, -1, 0, 1_700_000_000] {
+			let t = from_epoch_secs(secs).unwrap();
+			assert_eq!(epoch_secs(t), Some(secs));
+		}
+		let t = UNIX_EPOCH - Duration::from_millis(1500);
+		assert_eq!(epoch_secs(t), Some(-2));
+	}
+
+	/// Each file has its own temporary file, so writing the journal leaves
+	/// a file named like the old shared one alone, and one a crash left
+	/// behind doesn't get in the way.
+	#[test]
+	fn writing_atomically_changes_only_the_file_written() {
+		let dir = std::env::temp_dir().join(format!("hatchzip-atomic-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let journal = dir.join("game.zip.hatchzip");
+		let other = dir.join("game.zip.tmp");
+		fs::write(&other, b"someone else's").unwrap();
+		let stale = dir.join("game.zip.hatchzip.tmp");
+		fs::write(&stale, b"stale").unwrap();
+
+		write_atomic(&journal, b"new").unwrap();
+		assert_eq!(fs::read(&journal).unwrap(), b"new");
+		assert_eq!(fs::read(&other).unwrap(), b"someone else's");
+		assert!(!stale.exists());
+		fs::remove_dir_all(&dir).unwrap();
+	}
+
+	/// Where the probe says punching works, a punched range must read as
+	/// zeros, give its space back, and leave the length and every other byte
+	/// alone. Where it says it doesn't, the engine never punches.
+	#[test]
+	fn punched_ranges_free_space_and_nothing_else() {
+		let dir = std::env::temp_dir().join(format!("hatchzip-punch-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("data");
+		let len = 8usize << 20;
+		let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8 + 1).collect();
+		fs::write(&path, &data).unwrap();
+		// Windows refuses to flush through a read-only handle.
+		fs::OpenOptions::new()
+			.write(true)
+			.open(&path)
+			.unwrap()
+			.sync_all()
+			.unwrap();
+
+		let supported = can_punch(&dir);
+		eprintln!("punching supported in {}: {supported}", dir.display());
+		// CI runs on ext4, APFS and NTFS, which all free punched space, so
+		// there a "not supported" would be a bug hiding as a skip.
+		if std::env::var_os("HATCHZIP_EXPECT_PUNCH").is_some() {
+			assert!(supported, "this filesystem should free punched ranges");
+		}
+		if supported {
+			let before = platform::allocated_bytes(&path).unwrap();
+			let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+			// Deliberately unaligned, as the engine's ranges are.
+			let (from, to) = (1_000_003u64, 5_000_011u64);
+			assert!(platform::punch_hole(&f, from, to - from).unwrap());
+			f.sync_all().unwrap();
+			let after = platform::allocated_bytes(&path).unwrap();
+			let margin = platform::punch_margin(&dir);
+			eprintln!("allocated before {before}, after {after}");
+			assert!(
+				after + (to - from) - 2 * margin <= before,
+				"allocation went from {before} to {after}"
+			);
+			let got = fs::read(&path).unwrap();
+			assert_eq!(got.len(), len);
+			assert_eq!(got[..from as usize], data[..from as usize]);
+			assert_eq!(got[to as usize..], data[to as usize..]);
+			// Platforms that align inwards leave the edges as they were.
+			assert!(
+				got[from as usize..to as usize]
+					.iter()
+					.zip(&data[from as usize..to as usize])
+					.all(|(g, d)| *g == 0 || g == d)
+			);
+		}
+		fs::remove_dir_all(&dir).unwrap();
+	}
+}

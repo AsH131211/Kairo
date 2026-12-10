@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/kairo-app", "crates/kairo-fs"]
+exclude = ["crates/hatchzip-core"]
+default-members = ["crates/kairo-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+gio = { version = "0.21", features = ["v2_62"] }
+
+[workspace.metadata.kairo.yazi]
+repository = "https://github.com/sxyazi/yazi"
+revision = "67ab249341d511583c8eab8727825f3fb6688c1b"
+
+[profile.dev.package."*"]
+debug = false

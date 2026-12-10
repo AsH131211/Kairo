@@ -1,0 +1,19 @@
+# Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Keep Cargo.lock tracked for reproducible (--locked) application builds
+
+# Editors and OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+.env
+.env.*

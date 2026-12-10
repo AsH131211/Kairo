@@ -1,0 +1,16 @@
+[package]
+name = "kairo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["hatchzip"]
+hatchzip = ["kairo-fs/hatchzip"]
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
+gio.workspace = true
+gtk = { package = "gtk4", version = "0.10" }
+kairo-fs = { path = "../kairo-fs" }

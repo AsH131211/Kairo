@@ -1,0 +1,147 @@
+//! Android. The kernel is Linux, so everything not here comes from
+//! `linux.rs`; what is here is what bionic or Android's storage does
+//! differently.
+
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+
+pub use super::linux::*;
+
+/// Opens the archive for writing and makes sure no other HatchZip run has it.
+/// The lock is advisory, so it never gets in the way of our own readers.
+/// The standard library's `File::try_lock` is unsupported on Android, so
+/// this asks for the same `flock` itself. Shared storage (`/sdcard`) has
+/// no locks and answers `ENOSYS`, so there the lock is taken on a file in
+/// the state folder named after the archive's device and inode. That stops
+/// two runs on the archive that share a state folder; the app and the command
+/// line keep theirs in different folders, so it doesn't stop one of each.
+pub fn open_exclusive(path: &Path) -> io::Result<super::Exclusive> {
+	let file = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(path)?;
+	match lock(&file) {
+		Ok(()) => Ok(file.into()),
+		Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) => {
+			let stand_in = lock_in_state_dir(&file)?;
+			Ok(super::Exclusive::new(file, Some(stand_in)))
+		}
+		Err(e) => Err(e),
+	}
+}
+
+/// `flock` without waiting; `WouldBlock` when another run holds it.
+fn lock(file: &File) -> io::Result<()> {
+	loop {
+		// SAFETY: the descriptor is open for as long as `file` is.
+		if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+			return Ok(());
+		}
+		let e = io::Error::last_os_error();
+		return match e.raw_os_error() {
+			Some(libc::EINTR) => continue,
+			Some(libc::EWOULDBLOCK) => Err(io::ErrorKind::WouldBlock.into()),
+			_ => Err(e),
+		};
+	}
+}
+
+pub use super::unix::android_name_problem as name_problem;
+
+/// Shared storage is a FUSE file system that refuses symbolic links, and
+/// they are made last, after the archive is gone, so an archive holding one
+/// is refused up front instead.
+pub const SYMLINKS: bool = false;
+
+/// Locks `locks/<device>-<inode>` in the state folder for `archive`. The
+/// file stays behind when the run ends; only the lock on it goes.
+fn lock_in_state_dir(archive: &File) -> io::Result<File> {
+	use std::os::unix::fs::MetadataExt;
+	let dir = crate::chosen::state_dir()
+		.ok_or_else(|| {
+			io::Error::new(
+				io::ErrorKind::Unsupported,
+				"this storage can't lock the archive and there is no state folder to lock it in",
+			)
+		})?
+		.join("locks");
+	std::fs::create_dir_all(&dir)?;
+	let meta = archive.metadata()?;
+	let stand_in = std::fs::OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create(true)
+		.truncate(false)
+		.open(dir.join(format!("{:x}-{:x}", meta.dev(), meta.ino())))?;
+	lock(&stand_in)?;
+	Ok(stand_in)
+}
+
+/// An app has no home folder to keep state in, and nothing should be
+/// written before the app has said where with `session::set_state_dir`,
+/// so there is none yet.
+pub fn state_dir() -> Option<std::path::PathBuf> {
+	None
+}
+
+/// Shared storage is a FUSE file system, where `syncfs` does not reach the
+/// disk, so each file is flushed on its own.
+pub const SYNC_EACH_FILE: bool = true;
+
+pub fn sync_batch(_output: &Path) -> io::Result<()> {
+	Ok(())
+}
+
+/// Frees `len` bytes at `offset` without changing the file's length. Returns
+/// `Ok(false)` when the filesystem can't, as Android 11's shared storage
+/// can't. The kernel zeroes partial blocks at either end and frees the
+/// whole ones in between, so the range needs no alignment.
+///
+/// `fallocate64` rather than `fallocate`, whose `off_t` is 32 bits on 32-bit
+/// Android and would stop at 2 GiB.
+pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
+	if len == 0 {
+		return Ok(true);
+	}
+	let (Ok(off), Ok(len)) = (i64::try_from(offset), i64::try_from(len)) else {
+		return Err(io::ErrorKind::InvalidInput.into());
+	};
+	loop {
+		let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+		// SAFETY: the descriptor is open for as long as `file` is.
+		if unsafe { libc::fallocate64(file.as_raw_fd(), mode, off, len) } == 0 {
+			return Ok(true);
+		}
+		let e = io::Error::last_os_error();
+		match e.raw_os_error() {
+			Some(libc::EINTR) => continue,
+			Some(libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(false),
+			_ => return Err(e),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_state_folder_lock_keeps_a_second_run_off_until_the_first_ends() {
+		let named = std::env::temp_dir().join("hatchzip-test-named-state");
+		crate::chosen::name_state_dir(named);
+		let tmp = tempfile::tempdir().unwrap();
+		let archive = tmp.path().join("game.7z");
+		std::fs::write(&archive, b"7z").unwrap();
+		let first = File::open(&archive).unwrap();
+		let held = lock_in_state_dir(&first).unwrap();
+		let second = File::open(&archive).unwrap();
+		assert_eq!(
+			lock_in_state_dir(&second).unwrap_err().kind(),
+			io::ErrorKind::WouldBlock
+		);
+		drop(held);
+		assert!(lock_in_state_dir(&second).is_ok());
+	}
+}
