@@ -500,9 +500,7 @@ fn build_permissions_group(
 	group.add(&mode_row);
 
 	if is_symlink {
-		group.set_description(Some(
-			"Permissions apply to the link target, not the link itself.",
-		));
+		group.set_description(Some("Permissions shown are for the symbolic link itself."));
 		return group;
 	}
 
@@ -537,6 +535,10 @@ fn build_permissions_group(
 	);
 
 	let weak_exec = exec_switch.as_ref().map(|s| s.downgrade());
+	let weak_buttons: Vec<_> = class_buttons
+		.iter()
+		.map(|(shift, buttons)| (*shift, buttons.each_ref().map(|button| button.downgrade())))
+		.collect();
 	let sync_ui = Rc::new(clone!(
 		#[strong]
 		updating,
@@ -545,17 +547,19 @@ fn build_permissions_group(
 		#[weak]
 		mode_row,
 		#[strong]
-		class_buttons,
+		weak_buttons,
 		#[strong]
 		weak_exec,
 		move |mode: u32| {
 			updating.set(true);
 			mode_state.set(mode);
 			mode_row.set_subtitle(&format_mode(mode));
-			for (shift, buttons) in class_buttons.iter() {
-				buttons[0].set_active(mode & (0o4 << shift) != 0);
-				buttons[1].set_active(mode & (0o2 << shift) != 0);
-				buttons[2].set_active(mode & (0o1 << shift) != 0);
+			for (shift, buttons) in &weak_buttons {
+				for (bit, button) in [0o4, 0o2, 0o1].into_iter().zip(buttons) {
+					if let Some(button) = button.upgrade() {
+						button.set_active(mode & (bit << shift) != 0);
+					}
+				}
 			}
 			if let Some(switch) = weak_exec.as_ref().and_then(glib::WeakRef::upgrade) {
 				switch.set_active(mode & 0o100 != 0);
@@ -568,52 +572,36 @@ fn build_permissions_group(
 	let apply_mode = Rc::new(clone!(
 		#[weak]
 		browser,
+		#[weak]
+		group,
 		#[strong]
 		mode_state,
 		#[strong]
 		sync_ui,
-		#[strong]
-		path,
 		move |new_mode: u32| {
 			let previous = mode_state.get();
 			sync_ui(new_mode);
-			glib::spawn_future_local(clone!(
-				#[weak]
-				browser,
-				#[strong]
-				sync_ui,
-				#[strong]
-				path,
-				async move {
-					let job = Job::SetPermissions {
-						path: path.clone(),
-						mode: new_mode,
-					};
-					let mut outcome = kairo_fs::run(
-						job.clone(),
-						gio::Cancellable::new(),
-						Arc::new(kairo_fs::Progress::default()),
-					)
-					.await;
-					if outcome.permission_denied
-						&& outcome.completed == 0
-						&& let Some(session) = sudo::ensure_admin(
-							&browser,
-							&format!(
-								"Enter your sudo password to change permissions on {}.",
-								path.display()
-							),
-						)
-						.await
-					{
-						outcome = session.run_job(job).await;
+			group.set_sensitive(false);
+			browser.submit_with_result(
+				Job::SetPermissions {
+					path: path.clone(),
+					mode: new_mode,
+				},
+				1,
+				"Updating permissions",
+				clone!(
+					#[weak]
+					group,
+					#[strong]
+					sync_ui,
+					move |success| {
+						if !success {
+							sync_ui(previous);
+						}
+						group.set_sensitive(true);
 					}
-					if let Some(error) = outcome.error {
-						sync_ui(previous);
-						browser.toast(&format!("Could not update permissions · {error}"));
-					}
-				}
-			));
+				),
+			);
 		}
 	));
 

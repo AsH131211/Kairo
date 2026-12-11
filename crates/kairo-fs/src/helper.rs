@@ -2,18 +2,24 @@ use std::{
 	ffi::{OsStr, OsString},
 	fs::{self, DirBuilder, OpenOptions},
 	io::{self, BufRead, BufReader, BufWriter, Read, Write},
+	os::fd::{AsRawFd, RawFd},
 	os::unix::{
 		ffi::{OsStrExt, OsStringExt},
 		fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown},
 	},
 	path::{Path, PathBuf},
 	process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-	sync::{Arc, Mutex, mpsc},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicBool, Ordering},
+		mpsc,
+	},
 	thread,
-	time::Duration,
+	time::{Duration, Instant},
 };
 
 use gio::{glib, prelude::*};
+use zeroize::Zeroize;
 
 use crate::{
 	archive::ArchiveFormat,
@@ -156,12 +162,101 @@ pub fn default_sudo_binary() -> Option<PathBuf> {
 
 struct SessionPipe {
 	child: Child,
-	stdin: BufWriter<ChildStdin>,
+	stdin: ChildStdin,
 	stdout: BufReader<ChildStdout>,
 }
 
+impl SessionPipe {
+	fn stop(self) {
+		let Self {
+			mut child,
+			stdin,
+			stdout,
+		} = self;
+		drop(stdin);
+		drop(stdout);
+		for _ in 0..10 {
+			if let Ok(Some(_)) = child.try_wait() {
+				return;
+			}
+			thread::sleep(Duration::from_millis(15));
+		}
+		stop_child(&mut child);
+	}
+}
+
+fn stop_child(child: &mut Child) {
+	let _ = child.kill();
+	let _ = child.wait();
+}
+
+fn set_nonblocking(pipe: &impl AsRawFd) -> io::Result<()> {
+	let fd = pipe.as_raw_fd();
+	// The pipe owns fd for both fcntl calls.
+	let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+	if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(())
+}
+
+struct Interruptible<'a, T> {
+	io: &'a mut T,
+	fd: RawFd,
+	closed: &'a AtomicBool,
+}
+
+impl<T> Interruptible<'_, T> {
+	fn retry<R>(
+		&mut self,
+		events: libc::c_short,
+		mut operation: impl FnMut(&mut T) -> io::Result<R>,
+	) -> io::Result<R> {
+		while !self.closed.load(Ordering::Acquire) {
+			match operation(self.io) {
+				Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+					let mut descriptor = libc::pollfd {
+						fd: self.fd,
+						events,
+						revents: 0,
+					};
+					// The stream keeps fd open for the duration of this call.
+					if unsafe { libc::poll(&mut descriptor, 1, 50) } == -1 {
+						let error = io::Error::last_os_error();
+						if error.kind() != io::ErrorKind::Interrupted {
+							return Err(error);
+						}
+					}
+				}
+				result => return result,
+			}
+		}
+		Err(io::Error::new(
+			io::ErrorKind::BrokenPipe,
+			"Administrator session is closed",
+		))
+	}
+}
+
+impl<T: Read> Read for Interruptible<'_, T> {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		self.retry(libc::POLLIN, |reader| reader.read(buf))
+	}
+}
+
+impl<T: Write> Write for Interruptible<'_, T> {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.retry(libc::POLLOUT, |writer| writer.write(buf))
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.retry(libc::POLLOUT, Write::flush)
+	}
+}
+
 pub struct AdminSession {
-	pipe: Mutex<Option<SessionPipe>>,
+	pipe: Arc<Mutex<Option<SessionPipe>>>,
+	closed: AtomicBool,
 }
 
 impl Drop for AdminSession {
@@ -172,33 +267,48 @@ impl Drop for AdminSession {
 
 enum AuthEvent {
 	Ready(BufReader<ChildStdout>),
+	Prompt,
 	WrongPassword,
+	OutputClosed,
+	ErrorClosed(Option<String>),
 	Failed(String),
 }
 
 impl AdminSession {
-	pub fn close(&self) {
-		if let Ok(mut guard) = self.pipe.lock()
-			&& let Some(mut pipe) = guard.take()
-		{
-			let mut enc = Encoder::default();
-			enc.u8(6);
-			let _ = write_frame(&mut pipe.stdin, &enc.buf);
-			let _ = pipe.stdin.flush();
-			drop(pipe.stdin);
-			for _ in 0..10 {
-				if let Ok(Some(_)) = pipe.child.try_wait() {
-					return;
-				}
-				thread::sleep(Duration::from_millis(15));
-			}
-			let _ = pipe.child.kill();
-			let _ = pipe.child.wait();
+	fn new(mut child: Child, stdin: ChildStdin, stdout: BufReader<ChildStdout>) -> io::Result<Self> {
+		if let Err(error) = set_nonblocking(&stdin).and_then(|()| set_nonblocking(stdout.get_ref())) {
+			drop((stdin, stdout));
+			stop_child(&mut child);
+			return Err(error);
 		}
+		Ok(Self {
+			pipe: Arc::new(Mutex::new(Some(SessionPipe {
+				child,
+				stdin,
+				stdout,
+			}))),
+			closed: AtomicBool::new(false),
+		})
+	}
+
+	pub fn close(&self) {
+		if self.closed.swap(true, Ordering::AcqRel) {
+			return;
+		}
+		let pipe = self.pipe.clone();
+		thread::spawn(move || {
+			if let Some(session) = pipe
+				.lock()
+				.unwrap_or_else(|error| error.into_inner())
+				.take()
+			{
+				session.stop();
+			}
+		});
 	}
 
 	pub fn is_alive(&self) -> bool {
-		self.pipe.lock().is_ok_and(|g| g.is_some())
+		!self.closed.load(Ordering::Acquire)
 	}
 
 	pub fn try_nopasswd(exe: &Path, sudo_bin: &Path) -> Option<Self> {
@@ -212,8 +322,10 @@ impl AdminSession {
 			.stdout(Stdio::piped())
 			.stderr(Stdio::null());
 		let mut child = cmd.spawn().ok()?;
-		let stdin = child.stdin.take()?;
-		let stdout = child.stdout.take()?;
+		let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+			stop_child(&mut child);
+			return None;
+		};
 
 		let (tx, rx) = mpsc::channel();
 		thread::spawn(move || {
@@ -227,13 +339,7 @@ impl AdminSession {
 		});
 
 		match rx.recv_timeout(Duration::from_secs(3)) {
-			Ok(Some(reader)) => Some(Self {
-				pipe: Mutex::new(Some(SessionPipe {
-					child,
-					stdin: BufWriter::new(stdin),
-					stdout: reader,
-				})),
-			}),
+			Ok(Some(reader)) => Self::new(child, stdin, reader).ok(),
 			_ => {
 				let _ = child.kill();
 				let _ = child.wait();
@@ -247,6 +353,13 @@ impl AdminSession {
 		sudo_bin: &Path,
 		password: &mut Vec<u8>,
 	) -> Result<Self, AuthError> {
+		// Keep the whole password and its delimiter small enough for a new Linux pipe.
+		if password.len() >= libc::PIPE_BUF || password.contains(&b'\n') {
+			password.zeroize();
+			return Err(AuthError::Failed(
+				"The sudo password is too long or contains a newline".into(),
+			));
+		}
 		let mut cmd = Command::new(sudo_bin);
 		cmd
 			.arg("-S")
@@ -264,36 +377,18 @@ impl AdminSession {
 		let mut child = match spawn_res {
 			Ok(child) => child,
 			Err(error) => {
-				password.fill(0);
-				password.clear();
+				password.zeroize();
 				return Err(AuthError::Failed(error.to_string()));
 			}
 		};
 
-		let mut stdin = child
-			.stdin
-			.take()
-			.ok_or_else(|| AuthError::Failed("Could not open sudo input pipe".into()))?;
-		let stdout = child
-			.stdout
-			.take()
-			.ok_or_else(|| AuthError::Failed("Could not open sudo output pipe".into()))?;
-		let stderr = child
-			.stderr
-			.take()
-			.ok_or_else(|| AuthError::Failed("Could not open sudo error pipe".into()))?;
-
-		let write_res = stdin
-			.write_all(password)
-			.and_then(|()| stdin.write_all(b"\n"))
-			.and_then(|()| stdin.flush());
-		password.fill(0);
-		password.clear();
-		if let Err(error) = write_res {
-			let _ = child.kill();
-			let _ = child.wait();
-			return Err(AuthError::Failed(error.to_string()));
-		}
+		let (Some(mut stdin), Some(stdout), Some(stderr)) =
+			(child.stdin.take(), child.stdout.take(), child.stderr.take())
+		else {
+			password.zeroize();
+			stop_child(&mut child);
+			return Err(AuthError::Failed("Could not open sudo pipes".into()));
+		};
 
 		let (tx, rx) = mpsc::channel();
 		let tx_out = tx.clone();
@@ -304,9 +399,12 @@ impl AdminSession {
 				Ok(n) if n > 0 && line.trim() == HELPER_READY => {
 					let _ = tx_out.send(AuthEvent::Ready(reader));
 				}
+				Ok(0) => {
+					let _ = tx_out.send(AuthEvent::OutputClosed);
+				}
 				Ok(_) => {
 					let _ = tx_out.send(AuthEvent::Failed(
-						"Authentication failed before helper started".into(),
+						"Unexpected response from sudo helper".into(),
 					));
 				}
 				Err(error) => {
@@ -318,27 +416,15 @@ impl AdminSession {
 		thread::spawn(move || {
 			let mut reader = BufReader::new(stderr);
 			let mut line = String::new();
-			let mut prompts = 0u32;
-			let mut last_err = String::new();
+			let mut last_err = None;
 			loop {
 				line.clear();
 				match reader.read_line(&mut line) {
-					Ok(0) => {
-						if prompts >= 2 {
-							let _ = tx.send(AuthEvent::WrongPassword);
-						} else if !last_err.is_empty() {
-							let _ = tx.send(AuthEvent::Failed(last_err));
-						}
-						break;
-					}
+					Ok(0) => break,
 					Ok(_) => {
 						let trimmed = line.trim();
 						if trimmed == SUDO_PROMPT {
-							prompts += 1;
-							if prompts >= 2 {
-								let _ = tx.send(AuthEvent::WrongPassword);
-								break;
-							}
+							let _ = tx.send(AuthEvent::Prompt);
 						} else if !trimmed.is_empty() {
 							let lower = trimmed.to_ascii_lowercase();
 							if lower.contains("sorry, try again")
@@ -346,77 +432,102 @@ impl AdminSession {
 								|| lower.contains("authentication failure")
 							{
 								let _ = tx.send(AuthEvent::WrongPassword);
-								break;
 							}
-							last_err = trimmed.to_owned();
+							last_err = Some(trimmed.to_owned());
 						}
 					}
 					Err(_) => break,
 				}
 			}
-			// Keep draining stderr after authentication so sudo/child never blocks on full pipe.
-			let mut sink = [0u8; 256];
-			while reader.read(&mut sink).unwrap_or(0) > 0 {}
+			// This reader continues to drain stderr for the lifetime of a successful session.
+			let _ = tx.send(AuthEvent::ErrorClosed(last_err));
 		});
 
-		match rx.recv_timeout(Duration::from_secs(30)) {
-			Ok(AuthEvent::Ready(reader)) => Ok(Self {
-				pipe: Mutex::new(Some(SessionPipe {
-					child,
-					stdin: BufWriter::new(stdin),
-					stdout: reader,
-				})),
-			}),
-			Ok(AuthEvent::WrongPassword) => {
-				let _ = child.kill();
-				let _ = child.wait();
-				Err(AuthError::WrongPassword)
+		let deadline = Instant::now() + Duration::from_secs(30);
+		let mut password_sent = false;
+		let mut output_closed = false;
+		let mut error_closed = None;
+		let result = loop {
+			match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+				Ok(AuthEvent::Ready(reader)) => break Ok(reader),
+				Ok(AuthEvent::Prompt) if password_sent => break Err(AuthError::WrongPassword),
+				Ok(AuthEvent::Prompt) => {
+					// sudo may start the helper without a prompt. Only answer a real prompt.
+					let write = stdin
+						.write_all(password)
+						.and_then(|()| stdin.write_all(b"\n"));
+					password.zeroize();
+					if let Err(error) = write {
+						break Err(AuthError::Failed(error.to_string()));
+					}
+					password_sent = true;
+				}
+				Ok(AuthEvent::WrongPassword) => break Err(AuthError::WrongPassword),
+				Ok(AuthEvent::OutputClosed) => output_closed = true,
+				Ok(AuthEvent::ErrorClosed(error)) => error_closed = Some(error),
+				Ok(AuthEvent::Failed(error)) => break Err(AuthError::Failed(error)),
+				Err(_) => {
+					break Err(AuthError::Failed(
+						"Timed out waiting for sudo authentication".into(),
+					));
+				}
 			}
-			Ok(AuthEvent::Failed(msg)) => {
-				let _ = child.kill();
-				let _ = child.wait();
-				Err(AuthError::Failed(msg))
+			if output_closed && let Some(error) = error_closed.take() {
+				break Err(AuthError::Failed(error.unwrap_or_else(|| {
+					"Authentication failed before helper started".into()
+				})));
 			}
-			Err(_) => {
-				let _ = child.kill();
-				let _ = child.wait();
-				Err(AuthError::Failed(
-					"Timed out waiting for sudo authentication".into(),
-				))
+		};
+		password.zeroize();
+		match result {
+			Ok(reader) => {
+				Self::new(child, stdin, reader).map_err(|error| AuthError::Failed(error.to_string()))
+			}
+			Err(error) => {
+				drop(stdin);
+				stop_child(&mut child);
+				Err(error)
 			}
 		}
 	}
 
 	fn request(&self, req: &Request) -> Result<Response, String> {
+		if !self.is_alive() {
+			return Err("Administrator session is closed".into());
+		}
 		let mut guard = self
 			.pipe
 			.lock()
 			.map_err(|_| "Administrator session lock poisoned".to_owned())?;
-		let Some(pipe) = guard.as_mut() else {
+		let Some(pipe) = guard.as_mut().filter(|_| self.is_alive()) else {
 			return Err("Administrator session is closed".into());
 		};
-		let payload = req.encode();
-		if let Err(error) = write_frame(&mut pipe.stdin, &payload).and_then(|()| pipe.stdin.flush()) {
-			if let Some(mut dead) = guard.take() {
-				let _ = dead.child.kill();
-				let _ = dead.child.wait();
-			}
-			return Err(format!("Administrator session disconnected · {error}"));
+		let mut input = Interruptible {
+			fd: pipe.stdin.as_raw_fd(),
+			io: &mut pipe.stdin,
+			closed: &self.closed,
+		};
+		let result = write_frame(&mut input, &req.encode())
+			.and_then(|()| input.flush())
+			.and_then(|()| {
+				read_frame(&mut Interruptible {
+					fd: pipe.stdout.get_ref().as_raw_fd(),
+					io: &mut pipe.stdout,
+					closed: &self.closed,
+				})
+			});
+		if !self.is_alive() {
+			return Err("Administrator session is closed".into());
 		}
-		match read_frame(&mut pipe.stdout) {
+		match result {
 			Ok(Some(frame)) => Response::decode(&frame),
 			Ok(None) => {
-				if let Some(mut dead) = guard.take() {
-					let _ = dead.child.wait();
-				}
+				self.close();
 				Err("Administrator session ended unexpectedly".into())
 			}
 			Err(error) => {
-				if let Some(mut dead) = guard.take() {
-					let _ = dead.child.kill();
-					let _ = dead.child.wait();
-				}
-				Err(format!("Administrator session read error · {error}"))
+				self.close();
+				Err(format!("Administrator session disconnected · {error}"))
 			}
 		}
 	}
@@ -1333,6 +1444,11 @@ mod tests {
 		os::unix::{ffi::OsStringExt, fs::PermissionsExt},
 		path::PathBuf,
 	};
+	use std::{
+		sync::{Arc, mpsc},
+		thread,
+		time::Duration,
+	};
 
 	use gio::glib;
 
@@ -1340,6 +1456,52 @@ mod tests {
 		AdminSession, AuthError, HELPER_READY, Request, Response, SUDO_PROMPT, handle_request,
 	};
 	use crate::Job;
+
+	#[test]
+	fn authenticate_wipes_early_failure_and_sends_nothing_without_a_prompt() {
+		let dir = std::env::temp_dir().join(format!("kairo-sudo-{}", glib::uuid_string_random()));
+		fs::create_dir(&dir).unwrap();
+		let mut password = b"private".to_vec();
+		assert!(
+			AdminSession::authenticate(
+				PathBuf::from("/bin/true").as_path(),
+				&dir.join("missing"),
+				&mut password
+			)
+			.is_err()
+		);
+		assert!(password.is_empty());
+
+		let fake = dir.join("no-prompt.sh");
+		let report = dir.join("report");
+		let body = format!(
+			"#!/usr/bin/env bash\nprintf '{HELPER_READY}\\n'\nif IFS= read -r -t 0.05 value; then printf leaked; else printf clean; fi > '{}'\ncat >/dev/null\n",
+			report.display(),
+		);
+		fs::write(&fake, body).unwrap();
+		fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+		let mut password = b"private".to_vec();
+		let session =
+			AdminSession::authenticate(PathBuf::from("/bin/true").as_path(), &fake, &mut password)
+				.unwrap();
+		assert!(password.is_empty());
+		let deadline = std::time::Instant::now() + Duration::from_secs(2);
+		loop {
+			if let Ok(report) = fs::read(&report)
+				&& !report.is_empty()
+			{
+				assert_eq!(report, b"clean");
+				break;
+			}
+			assert!(
+				std::time::Instant::now() < deadline,
+				"fake sudo did not run"
+			);
+			thread::sleep(Duration::from_millis(5));
+		}
+		session.close();
+		fs::remove_dir_all(dir).unwrap();
+	}
 
 	#[test]
 	fn helper_requests_handle_non_utf8_and_preserve_permissions() {
@@ -1404,7 +1566,6 @@ mod tests {
 			IFS= read -r pass\n\
 			if [ \"$pass\" != \"secret\" ]; then\n\
 			  printf 'Sorry, try again.\\n{SUDO_PROMPT}\\n' >&2\n\
-			  IFS= read -r _ || true\n\
 			  exit 1\n\
 			fi\n\
 			printf '{HELPER_READY}\\n'\n\
@@ -1426,9 +1587,35 @@ mod tests {
 			AdminSession::authenticate(PathBuf::from("/bin/true").as_path(), &fake_sudo, &mut right)
 				.expect("correct password must succeed");
 		assert!(right.is_empty());
+		let session = Arc::new(session);
 		assert!(session.is_alive());
-		session.close();
+		let worker_session = session.clone();
+		let (done, result) = mpsc::channel();
+		thread::spawn(move || {
+			let _ = done.send(worker_session.request(&Request::Stat(PathBuf::from("/"))));
+		});
+		let started = std::time::Instant::now();
+		while session.pipe.try_lock().is_ok() {
+			assert!(
+				started.elapsed() < Duration::from_secs(2),
+				"request never started"
+			);
+			thread::sleep(Duration::from_millis(1));
+		}
+		let (closed, close_result) = mpsc::channel();
+		let closing_session = session.clone();
+		thread::spawn(move || {
+			closing_session.close();
+			let _ = closed.send(());
+		});
+		close_result.recv_timeout(Duration::from_secs(2)).unwrap();
 		assert!(!session.is_alive());
+		assert!(
+			result
+				.recv_timeout(Duration::from_secs(2))
+				.unwrap()
+				.is_err()
+		);
 
 		fs::remove_dir_all(&dir).unwrap();
 	}

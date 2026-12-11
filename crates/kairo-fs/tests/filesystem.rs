@@ -3,9 +3,9 @@ use std::{
 	fs,
 	os::unix::{
 		ffi::OsStringExt,
-		fs::{PermissionsExt, symlink},
+		fs::{MetadataExt, PermissionsExt, symlink},
 	},
-	path::PathBuf,
+	path::{Path, PathBuf},
 	sync::Arc,
 };
 
@@ -19,7 +19,11 @@ struct Fixture(PathBuf);
 
 impl Fixture {
 	fn new() -> Self {
-		let path = std::env::temp_dir().join(format!("kairo-test-{}", glib::uuid_string_random()));
+		Self::in_dir(&std::env::temp_dir())
+	}
+
+	fn in_dir(parent: &std::path::Path) -> Self {
+		let path = parent.join(format!("kairo-test-{}", glib::uuid_string_random()));
 		fs::create_dir(&path).unwrap();
 		Self(path)
 	}
@@ -27,7 +31,12 @@ impl Fixture {
 
 impl Drop for Fixture {
 	fn drop(&mut self) {
-		fs::remove_dir_all(&self.0).unwrap();
+		if let Err(error) = fs::remove_dir_all(&self.0) {
+			eprintln!(
+				"Could not clean up test fixture {}: {error}",
+				self.0.display()
+			);
+		}
 	}
 }
 
@@ -337,6 +346,330 @@ fn directory_copy_duplicate_delete_and_permissions() {
 }
 
 #[test]
+fn concurrent_publications_never_overwrite_a_winner() {
+	use std::{sync::Barrier, thread};
+	const CONTESTANTS: usize = 8;
+	let fixture = Fixture::new();
+	for round in 0..12 {
+		let root = fixture.0.join(format!("round-{round}"));
+		let out = root.join("destination");
+		fs::create_dir_all(&out).unwrap();
+		let mut paths = Vec::new();
+		for index in 0..CONTESTANTS {
+			let parent = root.join(format!("source-{index}"));
+			fs::create_dir(&parent).unwrap();
+			let source = parent.join("shared-name");
+			fs::write(&source, [index as u8; 64 * 1024]).unwrap();
+			paths.push(source);
+		}
+
+		let barrier = Barrier::new(CONTESTANTS);
+		let moving = round % 2 == 0;
+		let outcomes = thread::scope(|scope| {
+			let workers: Vec<_> = paths
+				.iter()
+				.map(|path| {
+					let barrier = &barrier;
+					let out = &out;
+					scope.spawn(move || {
+						barrier.wait();
+						run(
+							Job::Transfer {
+								sources: vec![path.clone()],
+								folder: out.clone(),
+								moving,
+							},
+							gio::Cancellable::new(),
+						)
+					})
+				})
+				.collect();
+			workers
+				.into_iter()
+				.map(|worker| worker.join().unwrap())
+				.collect::<Vec<_>>()
+		});
+		let winners: Vec<_> = outcomes
+			.iter()
+			.enumerate()
+			.filter(|(_, outcome)| outcome.completed == 1 && outcome.error.is_none())
+			.collect();
+		assert_eq!(winners.len(), 1, "round {round}: {outcomes:?}");
+		let winner = winners[0].0;
+		assert_eq!(
+			fs::read(out.join("shared-name")).unwrap(),
+			[winner as u8; 64 * 1024]
+		);
+		assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+		for (index, path) in paths.iter().enumerate() {
+			if moving && index == winner {
+				assert!(!path.exists());
+			} else {
+				assert_eq!(fs::read(path).unwrap(), [index as u8; 64 * 1024]);
+			}
+			let folder = path.parent().unwrap();
+			assert_eq!(
+				fs::read_dir(folder).unwrap().count(),
+				usize::from(path.exists())
+			);
+		}
+	}
+}
+
+#[test]
+fn permission_changes_reject_symlinks_and_work_on_unreadable_files() {
+	let fixture = Fixture::new();
+	let real = fixture.0.join("real");
+	let link = fixture.0.join("link");
+	fs::write(&real, b"contents").unwrap();
+	symlink(&real, &link).unwrap();
+	fs::set_permissions(&real, fs::Permissions::from_mode(0o000)).unwrap();
+	let change = |path| {
+		run(
+			Job::SetPermissions { path, mode: 0o640 },
+			gio::Cancellable::new(),
+		)
+	};
+	assert!(change(link).error.unwrap().contains("symbolic link"));
+	assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o000);
+	assert_eq!(change(real.clone()).completed, 1);
+	assert_eq!(fs::metadata(&real).unwrap().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn cross_mount_move_keeps_source_on_conflict_then_moves_the_whole_tree() {
+	let Some(other_mount) = std::env::var_os("KAIRO_TEST_OTHER_MOUNT") else {
+		return;
+	};
+	let fixture = Fixture::new();
+	let destination = Fixture::in_dir(&PathBuf::from(other_mount));
+	assert_ne!(
+		fs::metadata(&fixture.0).unwrap().dev(),
+		fs::metadata(&destination.0).unwrap().dev()
+	);
+
+	let source = fixture.0.join("folder");
+	fs::create_dir(&source).unwrap();
+	fs::write(source.join("contents"), b"original").unwrap();
+	symlink("contents", source.join("link")).unwrap();
+	fs::hard_link(source.join("contents"), source.join("other-name")).unwrap();
+	let target = destination.0.join("folder");
+	fs::write(&target, b"existing").unwrap();
+	let job = || Job::Transfer {
+		sources: vec![source.clone()],
+		folder: destination.0.clone(),
+		moving: true,
+	};
+	assert!(run(job(), gio::Cancellable::new()).error.is_some());
+	assert_eq!(fs::read(&target).unwrap(), b"existing");
+	assert_eq!(fs::read(source.join("contents")).unwrap(), b"original");
+
+	fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+
+	fs::remove_file(&target).unwrap();
+	let result = run(job(), gio::Cancellable::new());
+	let permissions = fs::metadata(&target).map(|meta| meta.mode() & 0o777);
+	if source.exists() {
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+	if target.exists() {
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+
+	assert_eq!(result.completed, 1, "{:?}", result.error);
+	assert_eq!(permissions.unwrap(), 0o555);
+	assert_eq!(fs::read(target.join("contents")).unwrap(), b"original");
+	assert_eq!(
+		fs::metadata(target.join("contents")).unwrap().ino(),
+		fs::metadata(target.join("other-name")).unwrap().ino()
+	);
+	assert_eq!(
+		fs::read_link(target.join("link")).unwrap(),
+		PathBuf::from("contents")
+	);
+	assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 0);
+	assert_eq!(fs::read_dir(&destination.0).unwrap().count(), 1);
+}
+
+// Set KAIRO_TEST_CASE_INSENSITIVE_MOUNTS to a colon-separated list of writable mounts.
+#[test]
+fn case_insensitive_volumes_support_case_renames_and_round_trip_moves() {
+	let Some(mounts) = std::env::var_os("KAIRO_TEST_CASE_INSENSITIVE_MOUNTS") else {
+		return;
+	};
+	for mount in std::env::split_paths(&mounts) {
+		let volume = Fixture::in_dir(&mount);
+		let home = Fixture::new();
+		let source = home.0.join("Folder");
+		fs::create_dir(&source).unwrap();
+		fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap();
+		fs::write(source.join("note.txt"), b"contents").unwrap();
+
+		let transfer = |path: PathBuf, parent: &Path| {
+			let outcome = run(
+				Job::Transfer {
+					sources: vec![path],
+					folder: parent.to_path_buf(),
+					moving: true,
+				},
+				gio::Cancellable::new(),
+			);
+			assert_eq!(outcome.completed, 1, "{mount:?}: {:?}", outcome.error);
+		};
+		let rename = |source: PathBuf, name: &str| {
+			let outcome = run(
+				Job::Rename {
+					source,
+					name: name.into(),
+				},
+				gio::Cancellable::new(),
+			);
+			assert_eq!(outcome.completed, 1, "{mount:?}: {:?}", outcome.error);
+		};
+
+		transfer(source.clone(), &volume.0);
+		assert!(!source.exists());
+		assert!(volume.0.join("folder/note.txt").is_file());
+		rename(volume.0.join("Folder"), "FOLDER");
+		let renamed = volume.0.join("FOLDER");
+		assert_eq!(
+			fs::read_dir(&volume.0)
+				.unwrap()
+				.next()
+				.unwrap()
+				.unwrap()
+				.path(),
+			renamed
+		);
+		rename(renamed.join("note.txt"), "Note.txt");
+		assert_eq!(
+			fs::read_dir(&renamed)
+				.unwrap()
+				.next()
+				.unwrap()
+				.unwrap()
+				.file_name(),
+			"Note.txt"
+		);
+		transfer(renamed.clone(), &home.0);
+		assert!(!renamed.exists());
+		assert_eq!(
+			fs::read(home.0.join("FOLDER/Note.txt")).unwrap(),
+			b"contents"
+		);
+	}
+}
+
+#[test]
+fn failed_cross_mount_copy_keeps_original_when_destination_is_full() {
+	let Some(mount) = std::env::var_os("KAIRO_TEST_SMALL_MOUNT") else {
+		return;
+	};
+	let home = Fixture::new();
+	let destination = Fixture::in_dir(&PathBuf::from(mount));
+	let source = home.0.join("too-large");
+	let file = fs::File::create(&source).unwrap();
+	file.set_len(64 * 1024 * 1024).unwrap();
+	let outcome = run(
+		Job::Transfer {
+			sources: vec![source.clone()],
+			folder: destination.0.clone(),
+			moving: true,
+		},
+		gio::Cancellable::new(),
+	);
+	assert_eq!(outcome.completed, 0, "{:?}", outcome.error);
+	assert!(
+		outcome
+			.error
+			.as_deref()
+			.is_some_and(|error| error.contains("No space left")),
+		"{outcome:?}"
+	);
+	assert_eq!(fs::metadata(source).unwrap().len(), 64 * 1024 * 1024);
+	assert_eq!(fs::read_dir(&destination.0).unwrap().count(), 0);
+}
+
+#[test]
+fn extract_here_preserves_a_read_only_directory_and_its_internal_symlink() {
+	let fixture = Fixture::new();
+	let root = &fixture.0;
+	let readonly = root.join("read-only");
+	fs::create_dir(&readonly).unwrap();
+	fs::write(readonly.join("real"), b"archive contents").unwrap();
+	symlink("real", readonly.join("link")).unwrap();
+	fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+	let archive = root.join("bundle.tar");
+	let result = run(
+		Job::Compress {
+			sources: vec![readonly.clone()],
+			archive: archive.clone(),
+			format: ArchiveFormat::Tar,
+		},
+		gio::Cancellable::new(),
+	);
+	fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+	assert_eq!(result.completed, 1, "{result:?}");
+
+	let destination = root.join("out");
+	fs::create_dir(&destination).unwrap();
+	let result = run(
+		Job::Extract {
+			archive,
+			destination: destination.clone(),
+			create_subfolder: false,
+		},
+		gio::Cancellable::new(),
+	);
+	let extracted = destination.join("read-only");
+	let mode = fs::metadata(&extracted).map(|meta| meta.mode() & 0o777);
+	if extracted.is_dir() {
+		fs::set_permissions(&extracted, fs::Permissions::from_mode(0o755)).unwrap();
+	}
+	assert_eq!(result.completed, 1, "{result:?}");
+	assert_eq!(mode.unwrap(), 0o555);
+	assert_eq!(
+		fs::read_link(extracted.join("link")).unwrap(),
+		PathBuf::from("real")
+	);
+	assert_eq!(
+		fs::read(extracted.join("link")).unwrap(),
+		b"archive contents"
+	);
+	assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+}
+
+#[test]
+fn extraction_rejects_symlinks_outside_the_output() {
+	let fixture = Fixture::new();
+	let link = fixture.0.join("link");
+	symlink("../outside", &link).unwrap();
+	let archive = fixture.0.join("bundle.tar");
+	let packed = run(
+		Job::Compress {
+			sources: vec![link],
+			archive: archive.clone(),
+			format: ArchiveFormat::Tar,
+		},
+		gio::Cancellable::new(),
+	);
+	assert_eq!(packed.completed, 1, "{:?}", packed.error);
+
+	let destination = fixture.0.join("extracted");
+	let outcome = run(
+		Job::Extract {
+			archive,
+			destination: destination.clone(),
+			create_subfolder: true,
+		},
+		gio::Cancellable::new(),
+	);
+	assert!(outcome.error.unwrap().contains("unsafe symlink"));
+	assert!(!destination.exists());
+	assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 2);
+}
+
+#[test]
 fn compress_extract_and_conflict_safety() {
 	assert!(is_archive("pack.tar.gz".as_ref(), None));
 	assert!(is_archive("pack.ZIP".as_ref(), None));
@@ -357,7 +690,7 @@ fn compress_extract_and_conflict_safety() {
 		ArchiveFormat::TarGz,
 		ArchiveFormat::SevenZ,
 	] {
-		let archive = unique_archive_path(root, "bundle", format);
+		let archive = unique_archive_path(root, "bundle", format).unwrap();
 		let outcome = run(
 			Job::Compress {
 				sources: vec![alpha.clone(), folder.clone()],
@@ -434,6 +767,15 @@ fn folder_stats_scan_counts_entries_and_bytes() {
 	assert_eq!(snap.folders, 1);
 	assert_eq!(snap.symlinks, 1);
 	assert!(snap.total_bytes >= 350);
+}
+
+#[test]
+fn cancelled_stats_scan_is_not_complete() {
+	let cancel = gio::Cancellable::new();
+	cancel.cancel();
+	let progress = Arc::new(StatsProgress::default());
+	scan_stats(vec![std::env::temp_dir()], &cancel, &progress, false);
+	assert!(!progress.snapshot().done);
 }
 
 #[cfg(feature = "hatchzip")]
@@ -516,4 +858,88 @@ fn hatchzip_inspect_extract_in_place_keep_and_restore() {
 		fs::read(out_inplace.join("payload.txt")).unwrap(),
 		b"hatchzip-large-archive-body"
 	);
+}
+
+#[test]
+fn undo_reverses_partial_moves_and_leaves_an_existing_restore_target_alone() {
+	let fixture = Fixture::new();
+	let source = fixture.0.join("source");
+	let destination = fixture.0.join("destination");
+	fs::create_dir(&source).unwrap();
+	fs::create_dir(&destination).unwrap();
+	fs::write(source.join("one"), b"original one").unwrap();
+	fs::write(source.join("two"), b"original two").unwrap();
+	fs::write(destination.join("two"), b"existing two").unwrap();
+
+	let context = glib::MainContext::new();
+	let progress = Arc::new(Progress::with_undo());
+	let outcome = context.block_on(kairo_fs::run(
+		Job::Transfer {
+			sources: vec![source.join("one"), source.join("two")],
+			folder: destination.clone(),
+			moving: true,
+		},
+		gio::Cancellable::new(),
+		progress.clone(),
+	));
+	assert_eq!(outcome.completed, 1);
+	assert!(outcome.error.is_some());
+	let changes = progress.take_undo();
+	assert_eq!(changes.len(), 1);
+
+	fs::write(source.join("one"), b"made later").unwrap();
+	let (outcome, remaining) = context.block_on(kairo_fs::undo(
+		changes,
+		gio::Cancellable::new(),
+		Arc::new(Progress::default()),
+	));
+	assert!(outcome.error.is_some());
+	assert_eq!(fs::read(source.join("one")).unwrap(), b"made later");
+	assert_eq!(fs::read(destination.join("one")).unwrap(), b"original one");
+
+	fs::remove_file(source.join("one")).unwrap();
+	let (outcome, remaining) = context.block_on(kairo_fs::undo(
+		remaining,
+		gio::Cancellable::new(),
+		Arc::new(Progress::default()),
+	));
+	assert_eq!(outcome.completed, 1, "{outcome:?}");
+	assert!(remaining.is_empty());
+	assert_eq!(fs::read(source.join("one")).unwrap(), b"original one");
+	assert_eq!(fs::read(source.join("two")).unwrap(), b"original two");
+	assert_eq!(fs::read(destination.join("two")).unwrap(), b"existing two");
+	assert!(!destination.join("one").exists());
+}
+
+#[test]
+fn undo_keeps_a_copied_folder_when_a_child_was_edited() {
+	let fixture = Fixture::new();
+	let source = fixture.0.join("folder");
+	let out = fixture.0.join("destination");
+	fs::create_dir(&source).unwrap();
+	fs::create_dir(&out).unwrap();
+	fs::write(source.join("one"), b"original").unwrap();
+
+	let context = glib::MainContext::new();
+	let progress = Arc::new(Progress::with_undo());
+	let outcome = context.block_on(kairo_fs::run(
+		Job::Transfer {
+			sources: vec![source],
+			folder: out.clone(),
+			moving: false,
+		},
+		gio::Cancellable::new(),
+		progress.clone(),
+	));
+	assert_eq!(outcome.completed, 1);
+	let child = out.join("folder/one");
+	fs::write(&child, b"edited after copying").unwrap();
+	let (outcome, remaining) = context.block_on(kairo_fs::undo(
+		progress.take_undo(),
+		gio::Cancellable::new(),
+		Arc::new(Progress::default()),
+	));
+	assert!(outcome.error.unwrap().contains("changed"));
+	assert_eq!(remaining.len(), 1);
+	assert_eq!(fs::read(child).unwrap(), b"edited after copying");
 }

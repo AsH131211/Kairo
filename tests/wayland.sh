@@ -17,8 +17,12 @@ mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"
 weston --backend=headless --renderer=pixman --fake-seat --width=1280 --height=800 --no-config \
     --log="$runtime/weston.log" -- /usr/bin/bash -c '
         cargo build --locked --offline -p kairo &&
-        dbus-run-session -- cargo test --locked --offline -p kairo browsing_on_wayland -- --ignored --nocapture &&
-            touch "$KAIRO_TEST_ROOT/passed"
+        dbus-run-session -- cargo test --locked --offline -p kairo browsing_on_wayland -- --ignored --nocapture || exit
+        if [[ ${KAIRO_TEST_GVFS:-0} == 1 ]]; then
+            env -u GIO_USE_VFS GVFS_DISABLE_FUSE=1 dbus-run-session -- \
+                cargo test --locked --offline -p kairo devices_on_wayland -- --ignored --nocapture || exit
+        fi
+        touch "$KAIRO_TEST_ROOT/passed"
     ' 2>"$runtime/session.log"
 if [[ ! -f "$fixture/passed" ]]; then
     cat "$runtime/session.log" "$runtime/weston.log"

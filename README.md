@@ -31,7 +31,16 @@ Design notes, Yazi provenance, dependency policy, and roadmap:
 
 - **Rust toolchain**: Rust `1.93+` with the default `hatchzip` feature enabled (or `1.85+` when building with `--no-default-features`).
 - **System libraries**: C toolchain, `pkg-config`, GTK4, libadwaita (`>= 1.5`), and GLib/GIO (`>= 2.62`).
+- **Archive extraction**: Install `bsdtar` from libarchive for standard extraction. The optional HatchZip integration also handles its supported archive formats.
 - **Runtime / test extras**: Desktop icon themes and default-application associations (`GVfs` for special URIs such as `trash:///`); `weston` and `dbus-run-session` for running the headless Wayland UI integration test.
+
+Kairo’s **Devices** sidebar updates when drives and phones connect or disconnect. Click a device to mount and open it. On Linux, install the GVfs UDisks backend for USB drives and the GVfs MTP backend for Android file transfer. On Arch Linux these are provided by `gvfs`, `udisks2`, and `gvfs-mtp`. Unlock an Android phone and choose **File transfer** on the phone to expose its storage.
+
+Drag selections from either file view onto a folder, an empty folder view, or anywhere across a destination row in the sidebar. Within Kairo, drops between folders on the same filesystem move by default. Hold **Ctrl** when starting a drag to copy, or **Shift** to move between local filesystems. Drops to Android storage copy. For an Android device, open its storage folder before dropping files.
+
+Use **Ctrl+C**, **Ctrl+X**, and **Ctrl+V** to copy, cut, and paste files. **Ctrl+A** selects all items, **F2** renames, **Delete** moves items to Trash, and **Ctrl+N** opens the current folder in a new window. These file shortcuts leave keyboard focus inside text fields to the editor.
+
+**Ctrl+Z** reverses recent local copies, moves, renames, creations, and moves to Trash in the current window. Undo keeps changed copies and existing restore targets in place. Undo history is held in memory for the lifetime of the window. Permanent deletion is irreversible.
 
 ## Building & Running
 
@@ -70,7 +79,16 @@ cargo test -p kairo-fs --no-default-features --locked
 
 # Headless Wayland + D-Bus UI integration suite
 bash tests/wayland.sh
+
+# Also exercise live sidebar updates and copies through GVfs's localtest backend
+KAIRO_TEST_GVFS=1 bash tests/wayland.sh
 ```
+
+To exercise real mount boundaries in the filesystem tests, set these optional variables before running the suite:
+
+- `KAIRO_TEST_OTHER_MOUNT` points to a writable directory on a different filesystem from the test process’s temporary directory.
+- `KAIRO_TEST_CASE_INSENSITIVE_MOUNTS` lists writable case-insensitive mounts separated by colons, such as VFAT and exFAT test volumes.
+- `KAIRO_TEST_SMALL_MOUNT` points to a disposable writable volume smaller than 64 MiB for the disk-full test.
 
 ## Attribution & Licenses
 

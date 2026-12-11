@@ -14,3 +14,4 @@ anyhow = { version = "1.0.104", optional = true }
 gio.workspace = true
 hatchzip-core = { path = "../hatchzip-core", optional = true }
 libc = "0.2"
+zeroize = "1"

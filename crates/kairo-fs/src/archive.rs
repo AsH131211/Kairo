@@ -1,17 +1,22 @@
 use std::{
 	ffi::OsStr,
-	fs::{self, DirBuilder},
-	io,
-	os::unix::fs::DirBuilderExt,
+	fs, io,
+	os::unix::{
+		fs::{MetadataExt, PermissionsExt},
+		process::CommandExt,
+	},
 	path::{Component, Path, PathBuf},
-	process::{Command, Stdio},
+	process::{Child, Command, Stdio},
 	thread,
 	time::Duration,
 };
 
-use gio::{glib, prelude::*};
+use gio::prelude::*;
 
-use crate::operations::{Progress, rename_exclusive};
+use crate::operations::{
+	Progress, mount_id, path_available, private_staging, remove_private_staging, rename_exclusive,
+	rename_staged_entry,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -138,16 +143,20 @@ pub fn archive_stem(name: &str) -> String {
 }
 
 /// Picks a non-colliding archive filename in `folder` for quick compression.
-pub fn unique_archive_path(folder: &Path, stem: &str, format: ArchiveFormat) -> PathBuf {
+pub fn unique_archive_path(
+	folder: &Path,
+	stem: &str,
+	format: ArchiveFormat,
+) -> io::Result<PathBuf> {
 	let ext = format.extension();
 	let first = folder.join(format!("{stem}.{ext}"));
-	if fs::symlink_metadata(&first).is_err() {
-		return first;
+	if path_available(&first)? {
+		return Ok(first);
 	}
 	for index in 2u32.. {
 		let candidate = folder.join(format!("{stem} ({index}).{ext}"));
-		if fs::symlink_metadata(&candidate).is_err() {
-			return candidate;
+		if path_available(&candidate)? {
+			return Ok(candidate);
 		}
 	}
 	unreachable!()
@@ -236,97 +245,89 @@ pub(crate) fn extract(
 		return Err(format!("{} is not a regular file", archive.display()));
 	}
 
-	let staging_parent = if create_subfolder {
+	let destination = if create_subfolder {
 		match fs::symlink_metadata(destination) {
 			Ok(_) => return Err(format!("{} already exists", destination.display())),
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Err(error) => return Err(format!("{} · {error}", destination.display())),
 		}
-		destination
+		let parent = destination
 			.parent()
-			.ok_or("Destination folder has no parent")?
+			.ok_or("Destination folder has no parent")?;
+		fs::canonicalize(parent)
+			.map_err(|error| format!("{} · {error}", parent.display()))?
+			.join(
+				destination
+					.file_name()
+					.ok_or("Destination folder has no name")?,
+			)
 	} else {
 		let dest_meta =
 			fs::metadata(destination).map_err(|error| format!("{} · {error}", destination.display()))?;
 		if !dest_meta.is_dir() {
 			return Err(format!("{} is not a folder", destination.display()));
 		}
-		destination
+		fs::canonicalize(destination).map_err(|error| format!("{} · {error}", destination.display()))?
 	};
 
-	let staging = create_staging(staging_parent, "extract")?;
+	let staging = if create_subfolder {
+		create_staging(
+			destination
+				.parent()
+				.ok_or("Destination folder has no parent")?,
+			"extract",
+		)?
+	} else {
+		// A mount root or a directory with an unwritable parent needs local staging.
+		let device = fs::metadata(&destination)
+			.map_err(|error| error.to_string())?
+			.dev();
+		let mount = mount_id(&destination).ok();
+		let sibling = destination.parent().filter(|parent| {
+			// Btrfs subvolumes can have separate rename domains under one mount.
+			fs::metadata(parent).is_ok_and(|meta| meta.dev() == device)
+				&& mount.is_some_and(|id| mount_id(parent).ok() == Some(id))
+		});
+		sibling
+			.and_then(|parent| create_staging(parent, "extract").ok())
+			.map_or_else(|| create_staging(&destination, "extract"), Ok)?
+	};
+	let payload = staging.join("payload");
 	let result = (|| -> Result<(), String> {
-		let mut extracted = false;
-		let mut last_error = None;
-
+		fs::create_dir(&payload).map_err(|error| error.to_string())?;
 		let mut bsdtar = Command::new("bsdtar");
+		// bsdtar checks each pathname for symlink traversal before writing entries.
 		bsdtar
+			.env_remove("TAR_READER_OPTIONS")
+			.env_remove("TAR_WRITER_OPTIONS")
 			.arg("-x")
 			.arg("--no-same-owner")
 			.arg("--no-same-permissions")
 			.arg("-f")
 			.arg(archive)
 			.arg("-C")
-			.arg(&staging);
+			.arg(&payload);
 		match run_cancellable(bsdtar, cancel) {
-			Ok(output) if output.status.success() => extracted = true,
-			Ok(output) => {
-				last_error = Some(command_error("Extraction failed", &output.stderr));
+			Ok(output) if output.status.success() => {}
+			Ok(output) => return Err(command_error("Extraction failed", &output.stderr)),
+			Err(SpawnOrRun::NotFound) => {
+				return Err("Install bsdtar (libarchive) to extract archives safely".into());
 			}
-			Err(SpawnOrRun::NotFound) => {}
 			Err(SpawnOrRun::Failed(msg)) => return Err(msg),
-		}
-
-		if !extracted {
-			clear_dir_contents(&staging)?;
-			if let Some(fallback) = build_fallback_extract(archive, &staging) {
-				match run_cancellable(fallback, cancel) {
-					Ok(output) if output.status.success() => extracted = true,
-					Ok(output) => {
-						if last_error.is_none() {
-							last_error = Some(command_error("Extraction failed", &output.stderr));
-						}
-					}
-					Err(SpawnOrRun::NotFound) => {}
-					Err(SpawnOrRun::Failed(msg)) => return Err(msg),
-				}
-			}
-		}
-
-		if !extracted {
-			return Err(last_error.unwrap_or_else(|| {
-				"No extraction tool found (install libarchive/bsdtar or unzip/tar/7z)".into()
-			}));
 		}
 
 		cancel
 			.set_error_if_cancelled()
 			.map_err(|error| error.to_string())?;
-		validate_extracted_tree(&staging, &staging)?;
+		validate_extracted_tree(&payload, &payload)?;
 
 		if create_subfolder {
-			use std::os::unix::fs::PermissionsExt;
-			let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o755));
-			rename_exclusive(&staging, destination)
+			fs::set_permissions(&payload, fs::Permissions::from_mode(0o755))
+				.map_err(|error| error.to_string())?;
+			rename_exclusive(&payload, &destination)
 				.map_err(|error| format!("{} · {error}", destination.display()))?;
 		} else {
-			let mut entries = Vec::new();
-			for entry in fs::read_dir(&staging).map_err(|error| error.to_string())? {
-				let entry = entry.map_err(|error| error.to_string())?;
-				let name = entry.file_name();
-				let target = destination.join(&name);
-				if fs::symlink_metadata(&target).is_ok() {
-					return Err(format!("{} already exists", target.display()));
-				}
-				entries.push((entry.path(), target));
-			}
-			for (staged_entry, target) in entries {
-				cancel
-					.set_error_if_cancelled()
-					.map_err(|error| error.to_string())?;
-				rename_exclusive(&staged_entry, &target)
-					.map_err(|error| format!("{} · {error}", target.display()))?;
-			}
+			publish_extracted_entries(&payload, &destination, cancel, publish_staged_entry)?;
 		}
 
 		progress
@@ -433,27 +434,73 @@ fn build_fallback_compress(
 	Ok(cmd)
 }
 
-fn build_fallback_extract(archive: &Path, staging: &Path) -> Option<Command> {
-	let lower = archive.to_string_lossy().to_ascii_lowercase();
-	if lower.ends_with(".zip") || lower.ends_with(".cbz") {
-		let mut cmd = Command::new("unzip");
-		cmd.arg("-q").arg("-n").arg(archive).arg("-d").arg(staging);
-		Some(cmd)
-	} else if lower.ends_with(".7z")
-		|| lower.ends_with(".rar")
-		|| lower.ends_with(".cbr")
-		|| lower.ends_with(".cab")
-	{
-		let mut cmd = Command::new("7z");
-		let mut out = std::ffi::OsString::from("-o");
-		out.push(staging.as_os_str());
-		cmd.arg("x").arg("-y").arg(out).arg("--").arg(archive);
-		Some(cmd)
-	} else {
-		let mut cmd = Command::new("tar");
-		cmd.arg("-xf").arg(archive).arg("-C").arg(staging);
-		Some(cmd)
+fn publish_staged_entry(source: &Path, target: &Path) -> io::Result<()> {
+	rename_staged_entry(source, target, rename_exclusive)
+}
+
+fn publish_extracted_entries(
+	payload: &Path,
+	destination: &Path,
+	cancel: &gio::Cancellable,
+	publish: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+	let mut entries = Vec::new();
+	for entry in fs::read_dir(payload).map_err(|error| error.to_string())? {
+		let entry = entry.map_err(|error| error.to_string())?;
+		let target = destination.join(entry.file_name());
+		match path_available(&target) {
+			Ok(true) => {}
+			Ok(false) => return Err(format!("{} already exists", target.display())),
+			Err(error) => return Err(format!("{} · {error}", target.display())),
+		}
+		entries.push((entry.path(), target));
 	}
+
+	let mut published: Vec<(&Path, &Path, _)> = Vec::new();
+	for (source, target) in &entries {
+		let result = cancel
+			.set_error_if_cancelled()
+			.map_err(|error| error.to_string())
+			.and_then(|()| {
+				publish(source, target).map_err(|error| format!("{} · {error}", target.display()))
+			});
+		if let Err(mut error) = result {
+			for (previous_source, previous_target, identity) in published.into_iter().rev() {
+				let current = fs::symlink_metadata(previous_target)
+					.ok()
+					.map(published_identity);
+				if current.is_none() {
+					continue;
+				}
+				if current != identity {
+					error.push_str(&format!(
+						" · Kept {} because it changed during extraction",
+						previous_target.display()
+					));
+				} else if let Err(rollback) = publish_staged_entry(previous_target, previous_source) {
+					error.push_str(&format!(
+						" · Could not roll back {} · {rollback}",
+						previous_target.display()
+					));
+				}
+			}
+			return Err(error);
+		}
+		let identity = fs::symlink_metadata(target).ok().map(published_identity);
+		published.push((source.as_path(), target.as_path(), identity));
+	}
+	Ok(())
+}
+
+fn published_identity(meta: fs::Metadata) -> (u64, u64, u64, u32, i64, i64) {
+	(
+		meta.dev(),
+		meta.ino(),
+		meta.len(),
+		meta.mode(),
+		meta.mtime(),
+		meta.mtime_nsec(),
+	)
 }
 
 /// Ensures extracted symlinks cannot escape the staging root and rejects special device/FIFO nodes.
@@ -465,7 +512,9 @@ fn validate_extracted_tree(root: &Path, current: &Path) -> Result<(), String> {
 		let file_type = meta.file_type();
 		if file_type.is_symlink() {
 			let target = fs::read_link(&path).map_err(|error| error.to_string())?;
-			if !symlink_stays_inside(root, current, &target) {
+			if !symlink_stays_inside(root, current, &target)
+				|| !fs::canonicalize(&path).is_ok_and(|resolved| resolved.starts_with(root))
+			{
 				return Err(format!(
 					"Blocked unsafe symlink {} → {}",
 					path.file_name().unwrap_or_default().to_string_lossy(),
@@ -512,31 +561,15 @@ fn symlink_stays_inside(root: &Path, link_dir: &Path, target: &Path) -> bool {
 }
 
 fn create_staging(parent: &Path, purpose: &str) -> Result<PathBuf, String> {
-	let staging = parent.join(format!(".kairo-{purpose}-{}", glib::uuid_string_random()));
-	DirBuilder::new()
-		.mode(0o700)
-		.create(&staging)
-		.map_err(|error| format!("{} · {error}", staging.display()))?;
-	Ok(staging)
-}
-
-fn clear_dir_contents(dir: &Path) -> Result<(), String> {
-	for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
-		let entry = entry.map_err(|error| error.to_string())?;
-		let path = entry.path();
-		let meta = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-		if meta.is_dir() {
-			fs::remove_dir_all(&path).map_err(|error| error.to_string())?;
-		} else {
-			fs::remove_file(&path).map_err(|error| error.to_string())?;
-		}
-	}
-	Ok(())
+	private_staging(parent, purpose).map_err(|error| format!("{} · {error}", parent.display()))
 }
 
 fn cleanup_staging(staging: &Path) {
-	if fs::symlink_metadata(staging).is_ok() {
-		let _ = fs::remove_dir_all(staging);
+	if let Err(error) = remove_private_staging(staging) {
+		eprintln!(
+			"Kairo could not remove staging directory {}: {error}",
+			staging.display()
+		);
 	}
 }
 
@@ -550,8 +583,19 @@ struct CmdOutput {
 	stderr: String,
 }
 
+fn stop_archive_command(child: &mut Child) {
+	// Compressor/filter children share this private process group and may hold stderr open.
+	// The child is still unreaped here, so its process-group ID cannot have been reused.
+	if let Ok(pid) = i32::try_from(child.id()) {
+		unsafe { libc::kill(-pid, libc::SIGKILL) };
+	}
+	let _ = child.kill();
+	let _ = child.wait();
+}
+
 fn run_cancellable(mut cmd: Command, cancel: &gio::Cancellable) -> Result<CmdOutput, SpawnOrRun> {
 	cmd
+		.process_group(0)
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
 		.stderr(Stdio::piped());
@@ -573,8 +617,7 @@ fn run_cancellable(mut cmd: Command, cancel: &gio::Cancellable) -> Result<CmdOut
 
 	let status = loop {
 		if cancel.is_cancelled() {
-			let _ = child.kill();
-			let _ = child.wait();
+			stop_archive_command(&mut child);
 			let _ = stderr_thread.join();
 			let msg = cancel
 				.set_error_if_cancelled()
@@ -587,8 +630,7 @@ fn run_cancellable(mut cmd: Command, cancel: &gio::Cancellable) -> Result<CmdOut
 			Ok(Some(status)) => break status,
 			Ok(None) => thread::sleep(Duration::from_millis(40)),
 			Err(error) => {
-				let _ = child.kill();
-				let _ = child.wait();
+				stop_archive_command(&mut child);
 				let _ = stderr_thread.join();
 				return Err(SpawnOrRun::Failed(error.to_string()));
 			}
@@ -618,6 +660,81 @@ mod tests {
 	use std::path::Path;
 
 	use super::symlink_stays_inside;
+
+	#[test]
+	fn archive_cancellation_terminates_filter_processes() {
+		use super::{private_staging, run_cancellable};
+		use gio::prelude::*;
+		use std::{
+			fs,
+			process::Command,
+			sync::mpsc,
+			thread,
+			time::{Duration, Instant},
+		};
+		let root = private_staging(&std::env::temp_dir(), "test").unwrap();
+		let ready = root.join("ready");
+		let mut command = Command::new("/bin/sh");
+		command
+			.current_dir(&root)
+			.args(["-c", "sleep 5 & : > ready; wait"]);
+		let cancel = gio::Cancellable::new();
+		let worker_cancel = cancel.clone();
+		let (done, result) = mpsc::channel();
+		thread::spawn(move || {
+			let _ = done.send(run_cancellable(command, &worker_cancel).is_err());
+		});
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while !ready.exists() {
+			assert!(
+				Instant::now() < deadline,
+				"mock archive command did not start"
+			);
+			thread::sleep(Duration::from_millis(5));
+		}
+		cancel.cancel();
+		assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+		fs::remove_dir_all(root).unwrap();
+	}
+
+	#[test]
+	fn extraction_rolls_back_when_a_destination_appears_during_publish() {
+		use super::{private_staging, publish_extracted_entries, rename_exclusive};
+		use std::{cell::Cell, fs};
+		let root = private_staging(&std::env::temp_dir(), "test").unwrap();
+		let payload = root.join("payload");
+		let output = root.join("output");
+		fs::create_dir(&payload).unwrap();
+		fs::create_dir(&output).unwrap();
+		fs::write(payload.join("one"), b"one").unwrap();
+		fs::write(payload.join("two"), b"two").unwrap();
+		let calls = Cell::new(0);
+		let conflict = std::cell::RefCell::new(None);
+		let result = publish_extracted_entries(
+			&payload,
+			&output,
+			&gio::Cancellable::new(),
+			|source, target| {
+				let index = calls.get();
+				calls.set(index + 1);
+				if index == 1 {
+					fs::write(target, b"newly created by another writer")?;
+					conflict.replace(Some(target.to_path_buf()));
+				}
+				rename_exclusive(source, target)
+			},
+		);
+		assert!(result.is_err());
+		assert_eq!(calls.get(), 2);
+		assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+		assert_eq!(
+			fs::read(conflict.take().unwrap()).unwrap(),
+			b"newly created by another writer"
+		);
+		assert_eq!(fs::read(payload.join("one")).unwrap(), b"one");
+		assert_eq!(fs::read(payload.join("two")).unwrap(), b"two");
+		fs::remove_dir_all(root).unwrap();
+	}
 
 	#[test]
 	fn symlink_escape_check_blocks_traversal_and_absolute_targets() {

@@ -329,6 +329,7 @@ fn render_plan(
 
 	let dest_entry = gtk::Entry::builder()
 		.text(plan.output.display().to_string())
+		.tooltip_text("Press Enter to update the destination and disk space plan")
 		.hexpand(true)
 		.sensitive(!plan.resuming)
 		.valign(gtk::Align::Center)
@@ -407,6 +408,8 @@ fn render_plan(
 		status_row,
 		#[weak]
 		extract_btn,
+		#[weak]
+		dest_entry,
 		#[strong]
 		plan,
 		move || {
@@ -438,7 +441,10 @@ fn render_plan(
 			after_row.set_subtitle(&glib::format_size(after));
 
 			let conflicts_ok = plan.existing_conflicts.is_empty() || replace_switch.is_active();
-			let status_text = if !fits {
+			let destination_committed = dest_entry.text().as_str() == plan.output.to_string_lossy();
+			let status_text = if !destination_committed {
+				"Press Enter to update the destination and disk space plan.".to_owned()
+			} else if !fits {
 				format!(
 					"Not enough free space (short by {})",
 					glib::format_size(needed.saturating_sub(plan.free))
@@ -454,11 +460,16 @@ fn render_plan(
 				"Ready — fits on disk".to_owned()
 			};
 			status_row.set_subtitle(&status_text);
-			extract_btn.set_sensitive(fits && conflicts_ok);
+			extract_btn.set_sensitive(fits && conflicts_ok && destination_committed);
 		}
 	));
 
 	update_space_ui();
+	dest_entry.connect_changed(clone!(
+		#[strong]
+		update_space_ui,
+		move |_| update_space_ui()
+	));
 	in_place_switch.connect_active_notify(clone!(
 		#[strong]
 		update_space_ui,
@@ -470,6 +481,7 @@ fn render_plan(
 		move |_| update_space_ui()
 	));
 
+	let extract_handler = Rc::new(RefCell::new(None));
 	dest_entry.connect_activate(clone!(
 		#[weak]
 		browser,
@@ -485,11 +497,20 @@ fn render_plan(
 		archive,
 		#[strong]
 		password_state,
+		#[strong]
+		extract_handler,
 		move |entry| {
-			let path = PathBuf::from(entry.text().trim());
-			if !path.is_absolute() {
+			let value = entry.text();
+			let value = value.trim();
+			if !value.starts_with('/') && !value.starts_with("~/") {
 				browser.toast("Enter an absolute destination folder path.");
 				return;
+			}
+			let Some(path) = super::desktop::location_file(value).path() else {
+				return;
+			};
+			if let Some(handler) = extract_handler.take() {
+				extract_btn.disconnect(handler);
 			}
 			load_plan(
 				&browser,
@@ -504,13 +525,11 @@ fn render_plan(
 		}
 	));
 
-	extract_btn.connect_clicked(clone!(
+	let handler = extract_btn.connect_clicked(clone!(
 		#[weak]
 		browser,
 		#[weak]
 		dialog,
-		#[weak]
-		dest_entry,
 		#[weak]
 		in_place_switch,
 		#[weak]
@@ -520,16 +539,7 @@ fn render_plan(
 		#[strong]
 		password_state,
 		move |_| {
-			let dest_text = dest_entry.text().trim().to_owned();
-			let destination = if dest_text.is_empty() {
-				plan.output.clone()
-			} else {
-				PathBuf::from(dest_text)
-			};
-			if !destination.is_absolute() {
-				browser.toast("Enter an absolute destination folder path.");
-				return;
-			}
+			let destination = plan.output.clone();
 			let keep_archive = !in_place_switch.is_active();
 			let replace_existing = replace_switch.is_active();
 			let password = password_state.borrow().clone();
@@ -547,6 +557,7 @@ fn render_plan(
 			);
 		}
 	));
+	extract_handler.replace(Some(handler));
 }
 
 fn add_group(

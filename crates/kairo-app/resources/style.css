@@ -1,78 +1,106 @@
-.kairo .kairo-header,
+/* Kairo’s quiet workspace: soft surfaces, light structure, one restrained accent. */
+.kairo .kairo-header {
+  background-color: @window_bg_color;
+}
+
 .kairo .kairo-sidebar {
-  background-color: mix(@window_bg_color, @accent_color, 0.035);
+  background-color: mix(@window_bg_color, @view_bg_color, 0.45);
+  border-right: 1px solid alpha(@window_fg_color, 0.07);
 }
 
 .kairo .kairo-sidebar-heading {
-  font-size: 0.86em;
-  font-weight: 700;
-  color: alpha(@window_fg_color, 0.70);
+  font-size: 0.78em;
+  font-weight: 600;
+  letter-spacing: 0.035em;
+  color: alpha(@window_fg_color, 0.55);
 }
 
 .kairo .kairo-place {
-  min-height: 34px;
+  min-height: 35px;
+  margin: 1px 6px;
   padding: 0 10px;
-  font-weight: 500;
+  border-radius: 7px;
+  color: alpha(@window_fg_color, 0.82);
+}
+
+.kairo .kairo-place:hover {
+  background-color: alpha(@window_fg_color, 0.045);
 }
 
 .kairo .kairo-place-current {
-  background-color: alpha(@accent_bg_color, 0.16);
+  background-color: alpha(@accent_bg_color, 0.10);
   color: @accent_color;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .kairo .kairo-path {
-  border-radius: 9px;
-  background-color: alpha(@window_fg_color, 0.055);
-  padding: 2px;
+  border-radius: 8px;
+  background-color: alpha(@window_fg_color, 0.035);
+  padding: 2px 4px;
 }
 
 .kairo .kairo-path button {
-  min-height: 28px;
+  min-height: 29px;
   padding-top: 0;
   padding-bottom: 0;
+  border-radius: 6px;
 }
 
 .kairo .kairo-current-crumb {
-  font-weight: 700;
+  font-weight: 600;
+  color: @window_fg_color;
 }
 
 .kairo .kairo-crumb-divider {
-  color: alpha(@window_fg_color, 0.45);
+  color: alpha(@window_fg_color, 0.28);
 }
 
 .kairo .kairo-grid {
-  padding: 12px;
+  padding: 18px 22px;
 }
 
 .kairo .kairo-grid > child {
   margin: 4px;
   padding: 13px 8px 11px;
-  border-radius: 12px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background-color: transparent;
+  transition: background-color 140ms ease;
 }
 
 .kairo .kairo-grid > child:hover {
-  background-color: alpha(@view_fg_color, 0.075);
+  background-color: alpha(@window_fg_color, 0.035);
 }
 
 .kairo .kairo-grid > child:selected {
-  background-color: alpha(@accent_bg_color, 0.20);
+  border-color: alpha(@accent_color, 0.16);
+  background-color: alpha(@accent_bg_color, 0.10);
   color: @view_fg_color;
-  box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.55);
-}
-
-.kairo .kairo-details row > cell {
-  padding-top: 8px;
-  padding-bottom: 8px;
-}
-
-.kairo .kairo-status {
-  font-size: 0.9em;
 }
 
 .kairo .kairo-grid > child label {
   min-height: 2.4em;
+}
+
+.kairo .kairo-details row:nth-child(even) {
+  background-color: alpha(@window_fg_color, 0.018);
+}
+
+.kairo .kairo-details row:selected {
+  background-color: alpha(@accent_bg_color, 0.10);
+}
+
+.kairo .kairo-details row > cell {
+  padding-top: 9px;
+  padding-bottom: 9px;
+}
+
+.kairo .kairo-status {
+  min-height: 34px;
+  padding: 0 12px;
+  border-top: 1px solid alpha(@window_fg_color, 0.06);
+  font-size: 0.88em;
+  color: alpha(@window_fg_color, 0.62);
 }
 
 .kairo-perm-btn {

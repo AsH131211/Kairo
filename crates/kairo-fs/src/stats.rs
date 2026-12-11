@@ -34,6 +34,7 @@ pub struct StatsSnapshot {
 
 impl StatsProgress {
 	pub fn snapshot(&self) -> StatsSnapshot {
+		let done = self.done.load(Ordering::Acquire);
 		StatsSnapshot {
 			files: self.files.load(Ordering::Relaxed),
 			folders: self.folders.load(Ordering::Relaxed),
@@ -41,7 +42,7 @@ impl StatsProgress {
 			total_bytes: self.total_bytes.load(Ordering::Relaxed),
 			allocated_bytes: self.allocated_bytes.load(Ordering::Relaxed),
 			unreadable: self.unreadable.load(Ordering::Relaxed),
-			done: self.done.load(Ordering::Acquire),
+			done,
 		}
 	}
 }
@@ -59,7 +60,9 @@ pub fn scan_stats(
 		}
 		walk(&path, cancel, progress, include_roots_in_counts);
 	}
-	progress.done.store(true, Ordering::Release);
+	progress
+		.done
+		.store(!cancel.is_cancelled(), Ordering::Release);
 }
 
 fn walk(path: &Path, cancel: &gio::Cancellable, progress: &StatsProgress, count_dir: bool) {

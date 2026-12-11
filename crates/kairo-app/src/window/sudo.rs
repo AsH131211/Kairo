@@ -339,6 +339,10 @@ pub(super) async fn open_protected_file(
 		}
 	};
 
+	if !session.is_alive() {
+		return;
+	}
+
 	if let Ok(text) = std::str::from_utf8(&bytes) {
 		show_protected_editor(browser, session.clone(), path, display_name, text);
 		return;
@@ -365,7 +369,11 @@ pub(super) async fn open_protected_file(
 	})
 	.await;
 
+	if !matches!(write_res, Ok(Ok(()))) || !session.is_alive() {
+		let _ = fs::remove_dir_all(&preview_dir);
+	}
 	match write_res {
+		Ok(Ok(())) if !session.is_alive() => {}
 		Ok(Ok(())) => {
 			browser.admin_temp_dirs.borrow_mut().push(preview_dir);
 			let uri = gio::File::for_path(&preview_path).uri();

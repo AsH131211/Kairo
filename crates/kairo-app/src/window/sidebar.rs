@@ -6,7 +6,7 @@ use gtk::{glib, glib::clone};
 use super::{Browser, button, clear, folder_name, scroller};
 
 impl Browser {
-	pub(super) fn sidebar(&self) -> gtk::ScrolledWindow {
+	pub(super) fn sidebar(self: &Rc<Self>) -> gtk::ScrolledWindow {
 		let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
 		content.set_margin_top(16);
@@ -42,6 +42,21 @@ impl Browser {
 
 		content.append(&self.places);
 
+		let devices_heading = heading("Devices");
+		devices_heading.set_margin_top(20);
+		content.append(&devices_heading);
+		content.append(&self.devices);
+		for child in std::iter::successors(self.places.first_child(), gtk::Widget::next_sibling) {
+			if let Some(uri) = child
+				.downcast_ref::<gtk::Button>()
+				.and_then(|button| button.action_target_value())
+				.and_then(|variant| variant.get::<String>())
+				&& uri != "trash:///"
+			{
+				self.register_sidebar_folder(&child, gio::File::for_uri(&uri));
+			}
+		}
+
 		let bookmark_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
 		let bookmark_label = heading("Bookmarks");
 		bookmark_label.set_hexpand(true);
@@ -50,12 +65,14 @@ impl Browser {
 		add.add_css_class("flat");
 		bookmark_header.append(&add);
 		bookmark_header.set_margin_top(20);
+		self.register_sidebar_bookmark_area(&bookmark_header);
 		content.append(&bookmark_header);
 		content.append(&self.bookmarks);
 
 		let sidebar = scroller(&content);
 		sidebar.add_css_class("kairo-sidebar");
 		sidebar.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+		self.install_sidebar_drop(&sidebar);
 		sidebar
 	}
 
@@ -140,6 +157,7 @@ impl Browser {
 		for folder in saved {
 			let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
 			let link = place(&folder_name(folder), "folder-symbolic", folder);
+			self.register_sidebar_folder(&row, folder.clone());
 			link.set_hexpand(true);
 			row.append(&link);
 
@@ -164,7 +182,7 @@ impl Browser {
 
 	pub(super) fn sync_sidebar(&self) {
 		let current = self.current();
-		for section in [&self.places, &self.bookmarks] {
+		for section in [&self.places, &self.devices, &self.bookmarks] {
 			for child in std::iter::successors(section.first_child(), gtk::Widget::next_sibling) {
 				let button = if let Some(row) = child.downcast_ref::<gtk::Box>() {
 					row.first_child().and_downcast::<gtk::Button>()
@@ -201,9 +219,17 @@ fn heading(text: &str) -> gtk::Label {
 	heading
 }
 
-fn place(text: &str, icon: &str, folder: &gio::File) -> gtk::Button {
+pub(super) fn place(text: &str, icon: &str, folder: &gio::File) -> gtk::Button {
+	let button = location_button(text, &gio::ThemedIcon::new(icon));
+	button.set_tooltip_text(Some(&folder.parse_name()));
+	button.set_action_name(Some("win.visit"));
+	button.set_action_target_value(Some(&folder.uri().to_variant()));
+	button
+}
+
+pub(super) fn location_button(text: &str, icon: &impl IsA<gio::Icon>) -> gtk::Button {
 	let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-	row.append(&gtk::Image::from_icon_name(icon));
+	row.append(&gtk::Image::from_gicon(icon));
 	row.append(
 		&gtk::Label::builder()
 			.label(text)
@@ -213,12 +239,7 @@ fn place(text: &str, icon: &str, folder: &gio::File) -> gtk::Button {
 			.build(),
 	);
 
-	let button = gtk::Button::builder()
-		.child(&row)
-		.tooltip_text(folder.parse_name())
-		.action_name("win.visit")
-		.action_target(&folder.uri().to_variant())
-		.build();
+	let button = gtk::Button::builder().child(&row).build();
 	button.add_css_class("flat");
 	button.add_css_class("kairo-place");
 	button.update_property(&[gtk::accessible::Property::Label(text)]);

@@ -1,13 +1,16 @@
 //! GTK-independent filesystem services for Kairo.
 
 mod archive;
+mod device_copy;
 #[cfg(feature = "hatchzip")]
 mod hatchzip;
 mod helper;
 mod operations;
 mod stats;
+mod undo;
 
 pub use archive::{ArchiveFormat, archive_stem, is_archive, unique_archive_path};
+pub use device_copy::copy_files;
 #[cfg(feature = "hatchzip")]
 pub use hatchzip::{
 	HATCHZIP_LARGE_THRESHOLD, HatchzipInspectError, HatchzipPlan, hatchzip_has_journal,
@@ -18,6 +21,7 @@ pub use helper::{
 };
 pub use operations::{Job, Outcome, Progress, run, unique_copy_path};
 pub use stats::{StatsProgress, StatsSnapshot, scan_stats};
+pub use undo::{UndoChange, undo};
 
 use gio::{glib, prelude::*};
 

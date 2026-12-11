@@ -4,7 +4,7 @@ use adw::prelude::*;
 use gtk::{gdk, glib, glib::clone, graphene};
 use kairo_fs::ArchiveFormat;
 
-use super::{Browser, desktop, open_with};
+use super::{Browser, open_with};
 use crate::views::{self, HitTarget, ItemMap};
 
 impl Browser {
@@ -102,7 +102,7 @@ impl Browser {
 			let clip_section = gio::Menu::new();
 			clip_section.append(Some("Cut"), Some("win.cut"));
 			clip_section.append(Some("Copy"), Some("win.copy"));
-			if single_dir && desktop::has_clipboard_files() {
+			if single_dir && self.has_clipboard_files() {
 				clip_section.append(Some("Paste into Folder"), Some("win.paste-into"));
 			}
 			clip_section.append(Some("Duplicate"), Some("win.duplicate"));

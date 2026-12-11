@@ -1,6 +1,8 @@
 mod actions;
 mod context_menu;
 mod desktop;
+mod devices;
+mod drag_drop;
 #[cfg(feature = "hatchzip")]
 mod hatchzip;
 mod open_with;
@@ -11,6 +13,7 @@ mod sudo;
 
 use std::{
 	cell::{Cell, RefCell},
+	cmp::Ordering,
 	path::PathBuf,
 	rc::Rc,
 	sync::Arc,
@@ -27,6 +30,7 @@ struct Browser {
 	history: RefCell<History>,
 	loading: RefCell<Option<glib::JoinHandle<()>>>,
 	visit: Cell<u64>,
+	open_selection: RefCell<Option<PathBuf>>,
 	entries: gio::ListStore,
 	selection: gtk::MultiSelection,
 	breadcrumbs: gtk::Box,
@@ -47,6 +51,9 @@ struct Browser {
 	search: gtk::SearchBar,
 	split: adw::OverlaySplitView,
 	places: gtk::Box,
+	devices: gtk::Box,
+	sidebar_targets: RefCell<Vec<drag_drop::SidebarTarget>>,
+	volume_watch: RefCell<Option<devices::VolumeWatch>>,
 	bookmarks: gtk::Box,
 	saved: RefCell<Option<Vec<gio::File>>>,
 	saving: Cell<bool>,
@@ -56,6 +63,9 @@ struct Browser {
 	toasts: adw::ToastOverlay,
 	progress: gtk::ProgressBar,
 	operation: RefCell<Option<gio::Cancellable>>,
+	undo: RefCell<Vec<Vec<kairo_fs::UndoChange>>>,
+	external_file_clipboard: Cell<bool>,
+	clipboard_read: RefCell<Option<glib::JoinHandle<()>>>,
 	admin: RefCell<Option<Arc<kairo_fs::AdminSession>>>,
 	admin_temp_dirs: RefCell<Vec<PathBuf>>,
 	admin_button: gtk::Button,
@@ -63,12 +73,15 @@ struct Browser {
 	prefer_hatchzip: Cell<bool>,
 }
 
-pub fn open(app: &adw::Application, folder: gio::File) {
+pub fn open(app: &adw::Application, file: gio::File) {
 	if let Some(window) = app.active_window() {
-		let _ = window.activate_action("win.visit", Some(&folder.uri().to_variant()));
+		let _ = window.activate_action("win.open-location-file", Some(&file.uri().to_variant()));
 		window.present();
 	} else {
-		open_new(app, folder);
+		let (window, browser) = build(app);
+		browser.load_bookmarks();
+		browser.open_location_file(file);
+		window.present();
 	}
 }
 
@@ -183,14 +196,13 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 					.then_with(by_name),
 				_ => by_name(),
 			};
-			views::is_directory(&b.info)
-				.cmp(&views::is_directory(&a.info))
-				.then(if reverse.get() {
-					order.reverse()
-				} else {
-					order
-				})
-				.into()
+			match (views::is_directory(&a.info), views::is_directory(&b.info)) {
+				(true, false) => Ordering::Less,
+				(false, true) => Ordering::Greater,
+				_ if reverse.get() => order.reverse(),
+				_ => order,
+			}
+			.into()
 		}
 	));
 	sort.connect_selected_notify(clone!(
@@ -375,6 +387,7 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		history: RefCell::default(),
 		loading: RefCell::default(),
 		visit: Cell::new(0),
+		open_selection: RefCell::default(),
 		entries,
 		selection,
 		breadcrumbs,
@@ -395,6 +408,9 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		search: search_bar.clone(),
 		split,
 		places: gtk::Box::new(gtk::Orientation::Vertical, 2),
+		devices: gtk::Box::new(gtk::Orientation::Vertical, 2),
+		sidebar_targets: RefCell::default(),
+		volume_watch: RefCell::default(),
 		bookmarks: gtk::Box::new(gtk::Orientation::Vertical, 2),
 		saved: RefCell::default(),
 		saving: Cell::new(false),
@@ -404,6 +420,9 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		toasts: adw::ToastOverlay::new(),
 		progress,
 		operation: RefCell::default(),
+		undo: RefCell::default(),
+		external_file_clipboard: Cell::default(),
+		clipboard_read: RefCell::default(),
 		admin: RefCell::default(),
 		admin_temp_dirs: RefCell::default(),
 		admin_button,
@@ -430,13 +449,17 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	window.set_content(Some(&content));
 
 	browser.install_actions(app, &window, show_hidden, &filter);
-	browser.install_context_menu(&grid, grid_map, &details, details_map);
+	browser.install_context_menu(&grid, grid_map.clone(), &details, details_map.clone());
+	browser.install_file_drag_drop(&grid, grid_map);
+	browser.install_file_drag_drop(&details, details_map);
+	browser.watch_devices();
 	if let Some(display) = gtk::gdk::Display::default() {
 		display.clipboard().connect_changed(clone!(
 			#[weak]
 			browser,
-			move |_| browser.update()
+			move |_| browser.refresh_clipboard_files()
 		));
+		browser.refresh_clipboard_files();
 	}
 	grid.connect_activate(clone!(
 		#[weak]
@@ -451,7 +474,10 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	browser.selection.connect_items_changed(clone!(
 		#[weak]
 		browser,
-		move |_, _, _, _| browser.update()
+		move |_, _, _, _| {
+			browser.select_opened_file();
+			browser.update();
+		}
 	));
 	browser.selection.connect_selection_changed(clone!(
 		#[weak]
@@ -479,10 +505,14 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 			if let Some(load) = browser.loading.take() {
 				load.abort();
 			}
+			if let Some(read) = browser.clipboard_read.take() {
+				read.abort();
+			}
 			browser.context_menu.popdown();
 			if browser.context_menu.parent().is_some() {
 				browser.context_menu.unparent();
 			}
+			browser.volume_watch.take();
 			browser.cleanup_admin();
 			glib::Propagation::Proceed
 		}
@@ -500,8 +530,9 @@ impl Browser {
 	}
 
 	pub(super) fn lock_admin(&self) {
-		if let Some(session) = self.admin.borrow_mut().take() {
-			session.close();
+		let was_active = self.admin.borrow().is_some();
+		self.cleanup_admin();
+		if was_active {
 			self.toast("Locked administrator mode.");
 		}
 		self.admin_button.set_visible(false);
@@ -515,6 +546,32 @@ impl Browser {
 		for dir in self.admin_temp_dirs.borrow_mut().drain(..) {
 			let _ = std::fs::remove_dir_all(dir);
 		}
+	}
+
+	fn has_clipboard_files(&self) -> bool {
+		self.external_file_clipboard.get() || desktop::has_local_clipboard_files()
+	}
+
+	fn refresh_clipboard_files(self: &Rc<Self>) {
+		if let Some(read) = self.clipboard_read.take() {
+			read.abort();
+		}
+		self.external_file_clipboard.set(false);
+		self.update();
+		if desktop::has_local_clipboard_files() {
+			return;
+		}
+		let browser = Rc::downgrade(self);
+		self
+			.clipboard_read
+			.replace(Some(glib::spawn_future_local(async move {
+				let contains_files = desktop::read_clipboard_files().await.is_some();
+				if let Some(browser) = browser.upgrade() {
+					browser.clipboard_read.take();
+					browser.external_file_clipboard.set(contains_files);
+					browser.update();
+				}
+			})));
 	}
 
 	fn commit_listing(
@@ -535,8 +592,18 @@ impl Browser {
 	}
 
 	fn navigate(self: &Rc<Self>, folder: gio::File, index: Option<usize>) {
+		self.load_location(folder, index, false);
+	}
+
+	fn open_location_file(self: &Rc<Self>, file: gio::File) {
+		self.search.set_search_mode(false);
+		self.load_location(file, None, true);
+	}
+
+	fn load_location(self: &Rc<Self>, location: gio::File, index: Option<usize>, select_file: bool) {
 		let visit = self.visit.get().wrapping_add(1);
 		self.visit.set(visit);
+		self.open_selection.take();
 		if let Some(previous) = self.loading.take() {
 			previous.abort();
 		}
@@ -545,10 +612,37 @@ impl Browser {
 			#[weak(rename_to = browser)]
 			self,
 			async move {
+				let mut selected = None;
+				let mut folder = location.clone();
+				if select_file
+					&& let Ok(info) = location
+						.query_info_future(
+							"standard::type,standard::is-hidden",
+							gio::FileQueryInfoFlags::NONE,
+							glib::Priority::DEFAULT,
+						)
+						.await
+					&& !views::is_directory(&info)
+					&& let Some(parent) = location.parent()
+				{
+					selected = location.basename();
+					folder = parent;
+					if info.is_hidden()
+						&& let Some(window) = browser.window.upgrade()
+						&& let Some(action) = window.lookup_action("hidden")
+					{
+						action.change_state(&true.to_variant());
+					}
+				}
 				let result = kairo_fs::list(&folder).await;
 				browser.loading.take();
+				let show_listing = |entries| {
+					browser.commit_listing(folder.clone(), index, entries);
+					browser.open_selection.replace(selected.clone());
+					browser.select_opened_file();
+				};
 				match result {
-					Ok(entries) => browser.commit_listing(folder, index, entries),
+					Ok(entries) => show_listing(entries),
 					Err(error) if sudo::is_permission_denied(&error) && folder.path().is_some() => {
 						browser.update();
 						let path = folder.path().unwrap();
@@ -561,8 +655,12 @@ impl Browser {
 							if browser.visit.get() != visit {
 								return;
 							}
-							match session.list(path).await {
-								Ok(entries) => browser.commit_listing(folder, index, entries),
+							let result = session.list(path).await;
+							if browser.visit.get() != visit {
+								return;
+							}
+							match result {
+								Ok(entries) => show_listing(entries),
 								Err(error) => {
 									browser.toast(&format!("Could not open {} · {error}", folder.parse_name()))
 								}
@@ -579,6 +677,32 @@ impl Browser {
 
 		self.loading.replace(Some(handle));
 		self.update();
+	}
+
+	fn select_opened_file(&self) {
+		let position = self.open_selection.borrow().as_ref().and_then(|name| {
+			(0..self.selection.n_items()).find(|&position| {
+				self
+					.selection
+					.item(position)
+					.and_downcast::<glib::BoxedAnyObject>()
+					.is_some_and(|item| item.borrow::<views::Entry>().info.name() == *name)
+			})
+		});
+		if let Some(position) = position {
+			self.open_selection.take();
+			self.selection.select_item(position, true);
+		}
+	}
+
+	fn entry_at(&self, position: u32) -> Option<(gio::File, gio::FileInfo)> {
+		let folder = self.current()?;
+		let entry = self
+			.selection
+			.item(position)
+			.and_downcast::<glib::BoxedAnyObject>()?;
+		let info = entry.borrow::<views::Entry>().info.clone();
+		Some((folder.child(info.name()), info))
 	}
 
 	fn current(&self) -> Option<gio::File> {
@@ -784,6 +908,7 @@ impl Browser {
 		let folder = self.current();
 		let local = folder.as_ref().is_some_and(gio::File::is_native);
 		let can_edit = local && !loading && !busy;
+		let can_copy = !loading && !busy && folder.as_ref().is_some_and(drag_drop::supports_drop);
 		self.spinner.set_spinning(loading);
 		self.spinner.set_visible(loading);
 		self.status.set_label(&if loading {
@@ -817,7 +942,7 @@ impl Browser {
 				!views::is_directory(info)
 					&& kairo_fs::is_archive(info.name().as_ref(), info.content_type().as_deref())
 			});
-		let has_clipboard = desktop::has_clipboard_files();
+		let has_clipboard = self.has_clipboard_files();
 
 		self.enable("back", self.history.borrow().neighbor(-1).is_some());
 		self.enable("forward", self.history.borrow().neighbor(1).is_some());
@@ -826,6 +951,7 @@ impl Browser {
 		self.enable("new-folder", can_edit);
 		self.enable("new-file", can_edit);
 		self.enable("rename", can_edit && selected == 1);
+		self.enable("undo", !busy && !self.undo.borrow().is_empty());
 		self.enable("copy-to", can_edit && selected > 0);
 		self.enable("move-to", can_edit && selected > 0);
 		self.enable("trash", can_edit && selected > 0);
@@ -842,9 +968,9 @@ impl Browser {
 		);
 		self.enable("open-terminal", local && !loading);
 		self.enable("cut", can_edit && selected > 0);
-		self.enable("copy", can_edit && selected > 0);
-		self.enable("paste", can_edit && has_clipboard);
-		self.enable("paste-into", can_edit && single_dir && has_clipboard);
+		self.enable("copy", can_copy && selected > 0);
+		self.enable("paste", can_copy && has_clipboard);
+		self.enable("paste-into", can_copy && single_dir && has_clipboard);
 		self.enable("duplicate", can_edit && selected > 0);
 		self.enable("copy-path", local && !loading);
 		self.enable("select-all", !loading && count > 0);
@@ -954,6 +1080,521 @@ mod tests {
 	use super::*;
 
 	#[test]
+	#[ignore = "requires an isolated Wayland and GVfs session; set KAIRO_TEST_GVFS=1 in tests/wayland.sh"]
+	fn devices_on_wayland() {
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("use tests/wayland.sh"));
+		let fixture = root.join("device-test");
+		fs::create_dir_all(fixture.join("source/folder")).unwrap();
+		fs::create_dir_all(fixture.join("device")).unwrap();
+		fs::create_dir_all(fixture.join("received")).unwrap();
+		fs::write(fixture.join("source/folder/report.txt"), b"sent to device").unwrap();
+
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.DeviceTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+		glib::MainContext::default().block_on(async {
+			let (window, browser) = build(&app);
+			window.present();
+			if let Ok(name) = std::env::var("KAIRO_TEST_DEVICE_NAME") {
+				wait_until("attached USB volume appears", || {
+					find_label_matching(browser.devices.upcast_ref(), &name).is_some()
+				})
+				.await;
+			}
+			let device = gio::File::for_uri("localtest:///");
+			let shown = || {
+				std::iter::successors(browser.devices.first_child(), gtk::Widget::next_sibling)
+					.filter_map(|row| row.first_child().and_downcast::<gtk::Button>())
+					.any(|button| {
+						button
+							.action_target_value()
+							.and_then(|value| value.get::<String>())
+							.is_some_and(|uri| gio::File::for_uri(&uri).equal(&device))
+					})
+			};
+			assert!(!shown());
+
+			for _ in 0..2 {
+				device
+					.mount_enclosing_volume_future(gio::MountMountFlags::NONE, gio::MountOperation::NONE)
+					.await
+					.unwrap();
+				wait_until("device added to the sidebar", shown).await;
+				let mount = gio::VolumeMonitor::get()
+					.mounts()
+					.into_iter()
+					.find(|mount| mount.root().equal(&device))
+					.unwrap();
+				let relative = fixture.join("device");
+				let destination = device.resolve_relative_path(relative.strip_prefix("/").unwrap());
+				assert!(!destination.is_native());
+
+				if !fixture.join("device/folder/report.txt").exists() {
+					assert!(browser.accept_file_drop(
+						vec![gio::File::for_path(fixture.join("source/folder"))],
+						destination.clone(),
+						false,
+						None
+					));
+					wait_until("dragged folder copied to virtual device", || {
+						browser.operation.borrow().is_none()
+					})
+					.await;
+					assert_eq!(
+						fs::read(fixture.join("device/folder/report.txt")).unwrap(),
+						b"sent to device"
+					);
+					assert!(fixture.join("source/folder/report.txt").exists());
+
+					let from_device = destination.child("folder");
+					let received = gio::File::for_path(fixture.join("received"));
+					assert!(browser.accept_file_drop(
+						vec![from_device.clone()],
+						received.clone(),
+						false,
+						None
+					));
+					wait_until("dragged folder copied back from virtual device", || {
+						browser.operation.borrow().is_none()
+					})
+					.await;
+					let output = fixture.join("received/folder/report.txt");
+					assert_eq!(fs::read(&output).unwrap(), b"sent to device");
+
+					fs::write(&output, b"keep existing file").unwrap();
+					assert!(browser.accept_file_drop(vec![from_device], received, false, None));
+					wait_until("device copy conflict handled", || {
+						browser.operation.borrow().is_none()
+					})
+					.await;
+					assert_eq!(fs::read(&output).unwrap(), b"keep existing file");
+				}
+
+				browser.navigate(destination, None);
+				wait_until("device folder opened", || {
+					browser
+						.current()
+						.is_some_and(|folder| folder.has_uri_scheme("localtest"))
+				})
+				.await;
+				let clipboard_source = fixture.join("source/clipboard.txt");
+				fs::write(&clipboard_source, b"pasted on device").unwrap();
+				if !fixture.join("device/clipboard.txt").exists() {
+					desktop::set_clipboard_files(vec![gio::File::for_path(&clipboard_source)], false);
+					wait_until("Paste enabled on device", || {
+						window
+							.lookup_action("paste")
+							.is_some_and(|action| action.is_enabled())
+					})
+					.await;
+					gtk::prelude::WidgetExt::activate_action(&window, "win.paste", None).unwrap();
+					wait_until("file from clipboard reached device", || {
+						fixture.join("device/clipboard.txt").exists() && browser.operation.borrow().is_none()
+					})
+					.await;
+					assert_eq!(
+						fs::read(fixture.join("device/clipboard.txt")).unwrap(),
+						b"pasted on device"
+					);
+				}
+
+				mount
+					.unmount_with_operation_future(gio::MountUnmountFlags::NONE, gio::MountOperation::NONE)
+					.await
+					.unwrap();
+				wait_until("device removed and browser left detached storage", || {
+					!shown()
+						&& browser
+							.current()
+							.is_some_and(|folder| folder.equal(&gio::File::for_path(glib::home_dir())))
+				})
+				.await;
+			}
+			window.close();
+		});
+	}
+
+	#[test]
+	#[ignore = "requires an isolated display and KAIRO_TEST_DRAG_DRIVER to generate pointer input"]
+	fn drag_drop_on_display() {
+		use std::process::Command;
+		let driver = std::env::var_os("KAIRO_TEST_DRAG_DRIVER").expect("set a pointer input driver");
+
+		let root =
+			PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("set a temporary XDG test root"));
+		let folder = root.join("pointer-test");
+		let destination = folder.join("Destination");
+		fs::create_dir_all(&destination).unwrap();
+		fs::write(folder.join("drag-copy.txt"), b"copy").unwrap();
+		fs::write(folder.join("grid-move.txt"), b"grid").unwrap();
+		fs::write(folder.join("details-move.txt"), b"details").unwrap();
+
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.PointerTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+		glib::MainContext::default().block_on(async {
+			let (window, browser) = build(&app);
+			window.set_title(Some("Kairo pointer integration test"));
+			browser.navigate(gio::File::for_path(&folder), None);
+			window.present();
+			wait_until("drag fixture loaded", || {
+				window.is_mapped() && browser.selection.n_items() == 4
+			})
+			.await;
+
+			for (view, name, modifier, contents) in [
+				("grid", "grid-move.txt", 0, b"grid".as_slice()),
+				("details", "details-move.txt", 0, b"details".as_slice()),
+				("details", "drag-copy.txt", 2, b"copy".as_slice()),
+			] {
+				gtk::prelude::WidgetExt::activate_action(
+					&window,
+					"win.view-mode",
+					Some(&view.to_variant()),
+				)
+				.unwrap();
+				let (widget, items) = if view == "details" {
+					(
+						browser.details.upcast_ref::<gtk::Widget>(),
+						&browser.details_map,
+					)
+				} else {
+					(browser.grid.upcast_ref::<gtk::Widget>(), &browser.grid_map)
+				};
+				let point = |name| {
+					let position = find_item_pos(&browser, name)?;
+					for y in (16..widget.height()).step_by(8) {
+						for x in (16..widget.width()).step_by(8) {
+							if items.hit_test(widget, f64::from(x), f64::from(y))
+								== views::HitTarget::Item(position)
+								&& let Some(point) =
+									widget.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32))
+							{
+								return Some((point.x() as i32, point.y() as i32));
+							}
+						}
+					}
+					None
+				};
+				wait_until("drop coordinates ready", || {
+					point(name).is_some() && point("Destination").is_some()
+				})
+				.await;
+				let (x1, y1) = point(name).unwrap();
+				let (x2, y2) = point("Destination").unwrap();
+
+				let driver = driver.clone();
+				let output = gio::spawn_blocking(move || {
+					Command::new(driver)
+						.args([x1, y1, x2, y2, modifier].map(|value| value.to_string()))
+						.output()
+						.unwrap()
+				})
+				.await
+				.unwrap();
+				assert!(
+					output.status.success(),
+					"{}",
+					String::from_utf8_lossy(&output.stderr)
+				);
+				wait_until("dragged file arrived", || {
+					destination.join(name).is_file() && browser.operation.borrow().is_none()
+				})
+				.await;
+				assert_eq!(fs::read(destination.join(name)).unwrap(), contents);
+				assert_eq!(folder.join(name).exists(), modifier == 2);
+			}
+			window.close();
+		});
+	}
+
+	#[test]
+	#[ignore = "requires an isolated display and KAIRO_TEST_DRAG_DRIVER to generate pointer input"]
+	fn sidebar_drop_on_display() {
+		let driver = std::env::var_os("KAIRO_TEST_DRAG_DRIVER").expect("set a pointer input driver");
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("set a test root"));
+		let source = root.join("sidebar-source");
+		let destination = root.join("sidebar-destination");
+		fs::create_dir_all(&source).unwrap();
+		fs::create_dir_all(&destination).unwrap();
+		let filename = "sidebar-file.txt";
+		fs::write(source.join(filename), b"sidebar drop").unwrap();
+
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.SidebarDropTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+
+		glib::MainContext::default().block_on(async {
+			let (window, browser) = build(&app);
+			window.present();
+			browser.navigate(gio::File::for_path(&source), None);
+			browser.load_bookmarks();
+			wait_until("sidebar fixture loaded", || {
+				window.is_active() && browser.selection.n_items() == 1 && browser.saved.borrow().is_some()
+			})
+			.await;
+			browser.change_bookmark(gio::File::for_path(&destination), true);
+			wait_until("bookmark added", || {
+				!browser.saving.get() && browser.bookmarks.first_child().is_some()
+			})
+			.await;
+			browser.split.set_show_sidebar(true);
+			glib::timeout_future(Duration::from_millis(400)).await;
+
+			let grid = &browser.grid;
+			let source_point = (16..grid.height())
+				.step_by(8)
+				.find_map(|y| {
+					(16..grid.width()).step_by(8).find_map(|x| {
+						(browser.grid_map.hit_test(grid, f64::from(x), f64::from(y))
+							== views::HitTarget::Item(0))
+						.then(|| grid.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)))
+						.flatten()
+					})
+				})
+				.unwrap();
+			let row = browser.bookmarks.first_child().unwrap();
+			let bounds = row.compute_bounds(&window).unwrap();
+			let x = (bounds.x() + bounds.width() - 8.0) as i32;
+			let y = (bounds.y() + bounds.height() / 2.0) as i32;
+			let args =
+				[source_point.x() as i32, source_point.y() as i32, x, y, 0].map(|value| value.to_string());
+			let drag_driver = driver.clone();
+			let result =
+				gio::spawn_blocking(move || std::process::Command::new(drag_driver).args(args).output())
+					.await
+					.unwrap()
+					.unwrap();
+			assert!(
+				result.status.success(),
+				"{}",
+				String::from_utf8_lossy(&result.stderr)
+			);
+			wait_until("file moved to the sidebar bookmark", || {
+				destination.join(filename).is_file() && browser.operation.borrow().is_none()
+			})
+			.await;
+			assert!(!source.join(filename).exists());
+			assert_eq!(
+				fs::read(destination.join(filename)).unwrap(),
+				b"sidebar drop"
+			);
+			assert!(find_label_matching(window.upcast_ref(), "completed").is_none());
+
+			let candidate = source.join("bookmark-me");
+			fs::create_dir(&candidate).unwrap();
+			browser.refresh();
+			wait_until("folder available to bookmark", || {
+				(0..browser.entries.n_items()).any(|position| {
+					browser.entries.item(position).is_some_and(|item| {
+						item.downcast::<glib::BoxedAnyObject>().is_ok_and(|entry| {
+							entry.borrow::<views::Entry>().info.display_name() == "bookmark-me"
+						})
+					})
+				})
+			})
+			.await;
+			let position = (0..browser.entries.n_items())
+				.find(|position| {
+					browser.entries.item(*position).is_some_and(|item| {
+						item.downcast::<glib::BoxedAnyObject>().is_ok_and(|entry| {
+							entry.borrow::<views::Entry>().info.display_name() == "bookmark-me"
+						})
+					})
+				})
+				.unwrap();
+			let folder_point = (16..grid.height())
+				.step_by(8)
+				.find_map(|y| {
+					(16..grid.width()).step_by(8).find_map(|x| {
+						(browser.grid_map.hit_test(grid, f64::from(x), f64::from(y))
+							== views::HitTarget::Item(position))
+						.then(|| grid.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)))
+						.flatten()
+					})
+				})
+				.unwrap();
+			let header = browser
+				.bookmarks
+				.upcast_ref::<gtk::Widget>()
+				.prev_sibling()
+				.unwrap();
+			let bounds = header.compute_bounds(&window).unwrap();
+			let args = [
+				folder_point.x() as i32,
+				folder_point.y() as i32,
+				(bounds.x() + bounds.width() / 2.0) as i32,
+				(bounds.y() + bounds.height() / 2.0) as i32,
+				0,
+			]
+			.map(|value| value.to_string());
+			let drag_driver = driver.clone();
+			let result =
+				gio::spawn_blocking(move || std::process::Command::new(drag_driver).args(args).output())
+					.await
+					.unwrap()
+					.unwrap();
+			assert!(
+				result.status.success(),
+				"{}",
+				String::from_utf8_lossy(&result.stderr)
+			);
+			wait_until("folder added from bookmark section drop", || {
+				!browser.saving.get()
+					&& browser.saved.borrow().as_ref().is_some_and(|saved| {
+						saved
+							.iter()
+							.any(|file| file.equal(&gio::File::for_path(&candidate)))
+					})
+			})
+			.await;
+			assert!(find_label_matching(window.upcast_ref(), "completed").is_none());
+
+			window.close();
+		});
+	}
+
+	#[test]
+	#[ignore = "requires an isolated Wayland and GVfs session with KAIRO_TEST_KEY_DRIVER"]
+	fn shortcuts_on_display() {
+		let driver = PathBuf::from(
+			std::env::var_os("KAIRO_TEST_KEY_DRIVER").expect("set a keyboard input driver"),
+		);
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("set a test root"));
+		let source = root.join("shortcut-source");
+		let destination = root.join("shortcut-dest");
+		fs::create_dir_all(&source).unwrap();
+		fs::create_dir_all(&destination).unwrap();
+		let original = source.join("shortcut.txt");
+		let pasted = destination.join("shortcut.txt");
+		fs::write(&original, b"shortcut data").unwrap();
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.ShortcutTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+
+		glib::MainContext::default().block_on(async {
+			let press = |key: &'static str| {
+				let driver = driver.clone();
+				async move {
+					let status =
+						gio::spawn_blocking(move || std::process::Command::new(driver).arg(key).status())
+							.await
+							.unwrap()
+							.unwrap();
+					assert!(status.success());
+				}
+			};
+			let (window, browser) = build(&app);
+			window.present();
+			browser.navigate(gio::File::for_path(&source), None);
+			wait_until("shortcut source ready", || {
+				window.is_active() && browser.selection.n_items() == 1
+			})
+			.await;
+			browser.selection.select_item(0, true);
+			assert!(browser.toggle_view.grab_focus());
+			press("copy").await;
+			wait_until("Ctrl+C copied files with toolbar focus", || {
+				browser.has_clipboard_files()
+			})
+			.await;
+			browser.navigate(gio::File::for_path(&destination), None);
+			wait_until("shortcut destination ready", || {
+				browser.current().and_then(|file| file.path()).as_ref() == Some(&destination)
+			})
+			.await;
+			assert!(browser.toggle_view.grab_focus());
+			press("paste").await;
+			wait_until("Ctrl+V pasted into an empty folder", || {
+				pasted.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+			assert!(original.exists());
+			assert_eq!(fs::read(&pasted).unwrap(), b"shortcut data");
+			browser.search.set_search_mode(true);
+			let entry = browser
+				.search
+				.child()
+				.and_downcast::<gtk::SearchEntry>()
+				.unwrap();
+			assert!(entry.grab_focus());
+			entry.set_text("text field");
+			press("undo").await;
+			assert!(
+				pasted.exists(),
+				"Ctrl+Z in a text field must leave files alone"
+			);
+			browser.search.set_search_mode(false);
+			assert!(browser.toggle_view.grab_focus());
+
+			press("undo").await;
+			wait_until("Ctrl+Z undid the copy", || {
+				!pasted.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+			assert!(original.exists());
+
+			browser.navigate(gio::File::for_path(&source), None);
+			wait_until("source open again", || {
+				browser.current().and_then(|file| file.path()).as_ref() == Some(&source)
+					&& browser.selection.n_items() == 1
+			})
+			.await;
+			browser.selection.select_item(0, true);
+			assert!(browser.toggle_view.grab_focus());
+			press("cut").await;
+			let payload = desktop::read_clipboard_files().await.unwrap();
+			assert!(payload.moving);
+			browser.navigate(gio::File::for_path(&destination), None);
+			wait_until("cut destination ready", || {
+				browser.current().and_then(|file| file.path()).as_ref() == Some(&destination)
+			})
+			.await;
+			assert!(browser.toggle_view.grab_focus());
+			press("paste").await;
+			wait_until("cut and paste moved the file", || {
+				pasted.exists() && !original.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+			press("undo").await;
+			wait_until("Ctrl+Z reversed the move", || {
+				original.exists() && !pasted.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+
+			browser.submit(
+				kairo_fs::Job::Trash(vec![original.clone()]),
+				1,
+				"Moving to Trash",
+			);
+			wait_until("original in Trash", || {
+				!original.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+			assert!(browser.toggle_view.grab_focus());
+			press("undo").await;
+			wait_until("Ctrl+Z restored the trashed file", || {
+				original.exists() && browser.operation.borrow().is_none()
+			})
+			.await;
+			assert_eq!(fs::read(original).unwrap(), b"shortcut data");
+			window.close();
+		});
+	}
+
+	#[test]
 	#[ignore = "requires a Wayland compositor and isolated XDG directories; run tests/wayland.sh"]
 	fn browsing_on_wayland() {
 		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("use tests/wayland.sh"));
@@ -1027,6 +1668,35 @@ mod tests {
 			})
 			.await;
 			assert!(browser.current().unwrap().equal(&folder));
+
+			gtk::prelude::WidgetExt::activate_action(
+				&window,
+				"win.open-location-file",
+				Some(&folder.child("report.txt").uri().to_variant()),
+			)
+			.unwrap();
+			wait_until("file argument selected in parent", || {
+				browser
+					.selected_entries()
+					.iter()
+					.any(|(file, _)| file.equal(&folder.child("report.txt")))
+			})
+			.await;
+			assert!(browser.current().unwrap().equal(&folder));
+
+			gtk::prelude::WidgetExt::activate_action(&window, "win.hidden", None).unwrap();
+			wait_until("hidden entries filtered", || {
+				browser.selection.n_items() == 2
+			})
+			.await;
+			browser.open_location_file(folder.child(".hidden"));
+			wait_until("explicit hidden file selected", || {
+				browser
+					.selected_entries()
+					.iter()
+					.any(|(file, _)| file.equal(&folder.child(".hidden")))
+			})
+			.await;
 
 			wait_until("bookmarks loaded", || browser.saved.borrow().is_some()).await;
 			gtk::prelude::WidgetExt::activate_action(&window, "win.bookmark", None).unwrap();
@@ -1245,6 +1915,23 @@ mod tests {
 			)
 			.unwrap();
 
+			let clipboard = gtk::gdk::Display::default().unwrap().clipboard();
+			let set_uri_clipboard = |uri: &str| {
+				let list = gtk::gdk::ContentProvider::for_bytes(
+					"text/uri-list",
+					&glib::Bytes::from_owned(format!("{uri}\r\n").into_bytes()),
+				);
+				clipboard.set_content(Some(&list)).unwrap();
+			};
+			set_uri_clipboard(&folder.child("report.txt").uri());
+			wait_until("local URIs enable paste", || browser.has_clipboard_files()).await;
+			set_uri_clipboard("https://example.com/");
+			wait_until("web link clipboard checked", || {
+				browser.clipboard_read.borrow().is_none()
+			})
+			.await;
+			assert!(!browser.has_clipboard_files());
+
 			// Find report.txt position, test Copy + Paste in same folder -> report (Copy).txt.
 			let report_pos = find_item_pos(&browser, "report.txt").unwrap();
 			assert!(browser.selection.select_item(report_pos, true));
@@ -1423,9 +2110,22 @@ mod tests {
 					hz_extract_btn.is_sensitive() && hz_extract_btn.is_mapped()
 				})
 				.await;
-				let expected_out = kairo_fs::hatchzip_inspect(&hz_zip, None, None)
+				let custom_output = fixture.join("HatchZip custom destination");
+				let destination = find_widget_by_type::<gtk::Entry>(hz_dialog.upcast_ref()).unwrap();
+				destination.set_text(custom_output.to_str().unwrap());
+				assert!(
+					!hz_extract_btn.is_sensitive(),
+					"an uncommitted destination must disable Extract"
+				);
+				destination.emit_activate();
+				wait_until("HatchZip replanned the new destination", || {
+					hz_extract_btn.is_sensitive()
+				})
+				.await;
+				let expected_out = kairo_fs::hatchzip_inspect(&hz_zip, Some(&custom_output), None)
 					.unwrap()
 					.output;
+
 				hz_extract_btn.activate();
 				wait_until("hatchzip extraction completed", || {
 					window.visible_dialog().is_none()
@@ -1599,8 +2299,18 @@ mod tests {
 					wait_until("editor closed", || window.visible_dialog().is_none()).await;
 
 					// Lock administrator mode and clean up test artifacts.
+					let preview_dir = root.join("admin-preview");
+					fs::create_dir(&preview_dir).unwrap();
+					fs::write(preview_dir.join("preview.bin"), [0xff]).unwrap();
+					browser
+						.admin_temp_dirs
+						.borrow_mut()
+						.push(preview_dir.clone());
+
 					gtk::prelude::WidgetExt::activate_action(&window, "win.lock-admin", None).unwrap();
 					assert!(!browser.admin_button.is_visible());
+					assert!(!preview_dir.exists());
+					assert!(browser.admin_temp_dirs.borrow().is_empty());
 					sudo::set_test_sudo_override(None);
 					browser.submit(
 						kairo_fs::Job::Delete(vec![locked_dir, locked_file]),

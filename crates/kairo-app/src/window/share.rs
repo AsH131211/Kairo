@@ -1,4 +1,8 @@
-use std::{path::PathBuf, process::Command, rc::Rc};
+use std::{
+	path::{Path, PathBuf},
+	process::{Command, Stdio},
+	rc::Rc,
+};
 
 use adw::prelude::*;
 use gtk::{glib, glib::clone};
@@ -50,7 +54,7 @@ pub(super) fn show_share_dialog(browser: &Rc<Browser>, paths: Vec<PathBuf>) {
 		#[strong]
 		paths,
 		move |_| {
-			desktop::set_file_clipboard(&paths, false);
+			desktop::set_clipboard_files(paths.iter().map(gio::File::for_path).collect(), false);
 			browser.toast("Copied file(s) to clipboard.");
 			dialog.close();
 		}
@@ -156,39 +160,30 @@ pub(super) fn show_share_dialog(browser: &Rc<Browser>, paths: Vec<PathBuf>) {
 		send_group.add(&zip_share);
 	}
 
-	for (binary, title, subtitle, icon) in [
+	for (binaries, title, subtitle, icon) in [
 		(
-			"blueman-sendto",
+			&["blueman-sendto", "bluetooth-sendto"][..],
 			"Send via Bluetooth…",
 			"Send selected items to a paired Bluetooth device",
 			"bluetooth-symbolic",
 		),
 		(
-			"bluetooth-sendto",
-			"Send via Bluetooth…",
-			"Send selected items to a paired Bluetooth device",
-			"bluetooth-symbolic",
-		),
-		(
-			"localsend_app",
+			&["localsend_app", "localsend"][..],
 			"Send via LocalSend",
 			"Share over local network with LocalSend",
 			"network-wireless-symbolic",
 		),
 		(
-			"localsend",
-			"Send via LocalSend",
-			"Share over local network with LocalSend",
-			"network-wireless-symbolic",
-		),
-		(
-			"warpinator",
+			&["warpinator"][..],
 			"Send via Warpinator",
 			"Share over local network with Warpinator",
 			"network-wireless-symbolic",
 		),
 	] {
-		if let Some(bin_path) = desktop::find_executable(binary) {
+		if let Some((binary, bin_path)) = binaries
+			.iter()
+			.find_map(|&binary| desktop::find_executable(binary).map(|path| (binary, path)))
+		{
 			let row = action_row(title, subtitle, icon);
 			row.connect_activated(clone!(
 				#[weak]
@@ -233,7 +228,8 @@ pub(super) fn show_share_dialog(browser: &Rc<Browser>, paths: Vec<PathBuf>) {
 			#[strong]
 			paths,
 			async move {
-				let devices = gio::spawn_blocking(move || query_kdeconnect_devices(&kdeconnect))
+				let query_program = kdeconnect.clone();
+				let devices = gio::spawn_blocking(move || query_kdeconnect_devices(&query_program))
 					.await
 					.unwrap_or_default();
 				send_group.remove(&kde_row);
@@ -259,21 +255,34 @@ pub(super) fn show_share_dialog(browser: &Rc<Browser>, paths: Vec<PathBuf>) {
 							dialog,
 							#[strong]
 							paths,
+							#[strong]
+							kdeconnect,
 							move |_| {
-								let mut cmd = Command::new("kdeconnect-cli");
-								cmd.arg("-d").arg(&id);
-								for path in &paths {
-									cmd.arg("--share").arg(path);
-								}
-								match desktop::spawn_detached(cmd) {
-									Ok(()) => {
-										browser.toast(&format!("Sent to {name} via KDE Connect."));
-										dialog.close();
+								dialog.close();
+								let paths = paths.clone();
+								let device = id.clone();
+								let program = kdeconnect.clone();
+								glib::spawn_future_local(clone!(
+									#[weak]
+									browser,
+									#[strong]
+									name,
+									async move {
+										let total = paths.len();
+										let result =
+											gio::spawn_blocking(move || share_kdeconnect(&program, &device, &paths))
+												.await;
+										match result {
+											Ok(sent) if sent == total => browser.toast(&format!(
+												"Queued {sent} item(s) for {name} via KDE Connect."
+											)),
+											Ok(sent) => browser.toast(&format!(
+												"KDE Connect queued {sent} of {total} item(s) for {name}."
+											)),
+											Err(_) => browser.toast("KDE Connect sharing stopped unexpectedly."),
+										}
 									}
-									Err(error) => {
-										browser.toast(&format!("Could not share via KDE Connect · {error}"));
-									}
-								}
+								));
 							}
 						));
 						send_group.add(&row);
@@ -298,7 +307,7 @@ fn action_row(title: &str, subtitle: &str, icon_name: &str) -> adw::ActionRow {
 	row
 }
 
-fn query_kdeconnect_devices(binary: &std::path::Path) -> Vec<(String, String)> {
+fn query_kdeconnect_devices(binary: &Path) -> Vec<(String, String)> {
 	let Ok(output) = Command::new(binary).args(["-a", "--id-name-only"]).output() else {
 		return Vec::new();
 	};
@@ -313,4 +322,58 @@ fn query_kdeconnect_devices(binary: &std::path::Path) -> Vec<(String, String)> {
 			Some((id.trim().to_owned(), name.trim().to_owned()))
 		})
 		.collect()
+}
+
+fn share_kdeconnect(program: &Path, device: &str, paths: &[PathBuf]) -> usize {
+	paths
+		.iter()
+		.filter(|path| {
+			Command::new(program)
+				.arg("-d")
+				.arg(device)
+				.arg("--share")
+				.arg(path)
+				.stdin(Stdio::null())
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.status()
+				.is_ok_and(|status| status.success())
+		})
+		.count()
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{fs, os::unix::fs::PermissionsExt};
+
+	use super::share_kdeconnect;
+
+	#[test]
+	fn kde_connect_uses_one_invocation_per_path_and_counts_failures() {
+		let root =
+			std::env::temp_dir().join(format!("kairo-share-{}", gtk::glib::uuid_string_random()));
+		fs::create_dir(&root).unwrap();
+		let program = root.join("fake-kdeconnect");
+		let calls = root.join("calls");
+		let quoted_calls = gtk::glib::shell_quote(&calls);
+		let script = format!(
+			"#!/bin/sh\n[ \"$#\" -eq 4 ] && [ \"$1\" = -d ] && [ \"$2\" = device ] && [ \"$3\" = --share ] || exit 2\nprintf '%s\\n' \"$4\" >> {}\ncase \"$4\" in */fail) exit 1;; esac\n",
+			quoted_calls.to_string_lossy(),
+		);
+		fs::write(&program, script).unwrap();
+		fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+		let paths = [
+			"/tmp/first file".into(),
+			"/tmp/fail".into(),
+			"/tmp/last file".into(),
+		];
+		let queued = share_kdeconnect(&program, "device", &paths);
+		let calls = fs::read_to_string(calls).unwrap();
+		fs::remove_dir_all(root).unwrap();
+		assert_eq!(queued, 2);
+		assert_eq!(
+			calls.lines().collect::<Vec<_>>(),
+			["/tmp/first file", "/tmp/fail", "/tmp/last file"]
+		);
+	}
 }

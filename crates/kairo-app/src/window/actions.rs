@@ -23,6 +23,12 @@ pub(super) fn menu() -> gio::Menu {
 			("New File", "new-file"),
 			("Rename…", "rename"),
 		][..],
+		&[("Undo", "undo")],
+		&[
+			("Gather Selected", "gather"),
+			("Copy Gathered Here", "place-gathered"),
+			("Clear Gather", "clear-gathered"),
+		],
 		&[
 			("Cut", "cut"),
 			("Copy", "copy"),
@@ -53,6 +59,15 @@ pub(super) fn menu() -> gio::Menu {
 	menu
 }
 
+enum FileWork {
+	Local(Job),
+	Undo(Vec<kairo_fs::UndoChange>),
+	DeviceCopy {
+		sources: Vec<gio::File>,
+		folder: gio::File,
+	},
+}
+
 impl Browser {
 	pub(super) fn install_actions(
 		self: &Rc<Self>,
@@ -72,6 +87,18 @@ impl Browser {
 			}
 		));
 		window.add_action(&visit);
+
+		let open_location = gio::SimpleAction::new("open-location-file", Some(glib::VariantTy::STRING));
+		open_location.connect_activate(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			move |_, parameter| {
+				if let Some(uri) = parameter.and_then(glib::Variant::str) {
+					browser.open_location_file(gio::File::for_uri(uri));
+				}
+			}
+		));
+		window.add_action(&open_location);
 
 		let hidden = gio::SimpleAction::new_stateful("hidden", None, &false.to_variant());
 		hidden.connect_change_state(clone!(
@@ -204,6 +231,23 @@ impl Browser {
 				}
 			}),
 			("refresh", |browser| browser.refresh()),
+			("undo", |browser| browser.undo_last()),
+			("home", |browser| {
+				browser.navigate(gio::File::for_path(glib::home_dir()), None)
+			}),
+			("new-window", |browser| {
+				if let Some(app) = browser.app.upgrade() {
+					let folder = browser
+						.current()
+						.unwrap_or_else(|| gio::File::for_path(glib::home_dir()));
+					super::open_new(&app, folder);
+				}
+			}),
+			("close-window", |browser| {
+				if let Some(window) = browser.window.upgrade() {
+					window.close();
+				}
+			}),
 			("new-folder", |browser| browser.prompt_name(true, false)),
 			("new-file", |browser| browser.prompt_name(false, false)),
 			("rename", |browser| browser.prompt_name(false, true)),
@@ -283,6 +327,9 @@ impl Browser {
 			("win.back", &["<Alt>Left"][..]),
 			("win.forward", &["<Alt>Right"]),
 			("win.up", &["<Alt>Up"]),
+			("win.home", &["<Alt>Home"]),
+			("win.new-window", &["<Ctrl>n"]),
+			("win.close-window", &["<Ctrl>w"]),
 			("win.refresh", &["F5", "<Ctrl>r"]),
 			("win.new-folder", &["<Ctrl><Shift>n"]),
 			("win.bookmark", &["<Ctrl>d"]),
@@ -300,6 +347,7 @@ impl Browser {
 			("<Ctrl>x", "win.cut"),
 			("<Ctrl>c", "win.copy"),
 			("<Ctrl>v", "win.paste"),
+			("<Ctrl>z", "win.undo"),
 			("<Ctrl><Shift>c", "win.copy-path"),
 			("<Ctrl><Shift>d", "win.duplicate"),
 			("<Ctrl>a", "win.select-all"),
@@ -314,11 +362,22 @@ impl Browser {
 			if let Some(trigger) = gtk::ShortcutTrigger::parse_string(trigger) {
 				view_shortcuts.add_shortcut(gtk::Shortcut::new(
 					Some(trigger),
-					Some(gtk::NamedAction::new(action)),
+					Some(gtk::CallbackAction::new(move |widget, _| {
+						let Some(window) = widget.downcast_ref::<adw::ApplicationWindow>() else {
+							return glib::Propagation::Proceed;
+						};
+						if window.visible_dialog().is_some()
+							|| gtk::prelude::RootExt::focus(window)
+								.is_some_and(|focus| focus.is::<gtk::Editable>() || focus.is::<gtk::TextView>())
+						{
+							return glib::Propagation::Proceed;
+						}
+						widget.activate_action(action, None).is_ok().into()
+					})),
 				));
 			}
 		}
-		self.overlay.add_controller(view_shortcuts);
+		window.add_controller(view_shortcuts);
 	}
 
 	pub(super) fn set_view_mode(&self, mode: &str) {
@@ -368,7 +427,7 @@ impl Browser {
 			&initial,
 			|browser, value| {
 				if value.starts_with('/') || value.starts_with("~/") || value.contains("://") {
-					browser.navigate(gio::File::for_parse_name(value), None);
+					browser.navigate(desktop::location_file(value), None);
 				} else {
 					browser.toast("Enter an absolute folder path or URI.");
 				}
@@ -436,22 +495,20 @@ impl Browser {
 	}
 
 	fn clipboard_copy(&self, moving: bool) {
-		let paths = self.selected_paths();
-		if paths.is_empty() {
+		let files: Vec<_> = self
+			.selected_entries()
+			.into_iter()
+			.map(|(file, _)| file)
+			.collect();
+		if files.is_empty() {
 			return;
 		}
-		let count = paths.len();
-		desktop::set_file_clipboard(&paths, moving);
+		desktop::set_clipboard_files(files, moving);
 		self.update();
-		self.toast(&if moving {
-			format!("Cut {count} item(s) to clipboard.")
-		} else {
-			format!("Copied {count} item(s) to clipboard.")
-		});
 	}
 
-	fn paste(self: &Rc<Self>, target_folder: Option<PathBuf>) {
-		let Some(folder) = target_folder.or_else(|| self.current().and_then(|f| f.path())) else {
+	fn paste(self: &Rc<Self>, target_folder: Option<gio::File>) {
+		let Some(folder) = target_folder.or_else(|| self.current()) else {
 			return;
 		};
 		glib::spawn_future_local(clone!(
@@ -462,40 +519,58 @@ impl Browser {
 					browser.toast("Clipboard has no files to paste.");
 					return;
 				};
-				if payload.paths.is_empty() {
-					browser.toast("Clipboard has no files to paste.");
+				if super::drag_drop::mtp_root(&folder) {
+					browser.toast("Open the phone’s storage folder before pasting files.");
 					return;
 				}
-				let total = payload.paths.len();
-				let same_parent = payload
-					.paths
+				let total = payload.files.len();
+				let local_sources = payload
+					.files
 					.iter()
-					.all(|path| path.parent() == Some(folder.as_path()));
-
-				if payload.moving && same_parent {
-					browser.toast("Selected item(s) are already in this folder.");
+					.map(gio::File::path)
+					.collect::<Option<Vec<_>>>();
+				let (Some(sources), Some(path)) = (local_sources, folder.path()) else {
+					if payload.moving {
+						browser.toast("Cut and paste requires local folders. Use Copy for this device.");
+					} else {
+						browser.submit_device_copy(payload.files, folder);
+					}
+					return;
+				};
+				let same_parent = payload
+					.files
+					.iter()
+					.all(|file| file.parent().is_some_and(|parent| parent.equal(&folder)));
+				if same_parent {
+					if payload.moving {
+						browser.toast("Selected item(s) are already in this folder.");
+					} else {
+						browser.submit(
+							Job::Duplicate {
+								sources,
+								folder: path,
+							},
+							total,
+							"Duplicating",
+						);
+					}
 					return;
 				}
-				if !payload.moving && same_parent {
-					browser.submit(
-						Job::Duplicate {
-							sources: payload.paths,
-							folder,
-						},
-						total,
-						"Duplicating",
-					);
-				} else {
-					browser.submit(
-						Job::Transfer {
-							sources: payload.paths,
-							folder,
-							moving: payload.moving,
-						},
-						total,
-						if payload.moving { "Moving" } else { "Copying" },
-					);
-				}
+				let cut_files = payload.moving.then_some(payload.files);
+				browser.submit_with_result(
+					Job::Transfer {
+						sources,
+						folder: path,
+						moving: payload.moving,
+					},
+					total,
+					if payload.moving { "Moving" } else { "Copying" },
+					move |success| {
+						if success && let Some(files) = cut_files {
+							desktop::clear_cut_clipboard(&files);
+						}
+					},
+				);
 			}
 		));
 	}
@@ -504,10 +579,8 @@ impl Browser {
 		let Some((file, info)) = self.selected_entries().into_iter().next() else {
 			return;
 		};
-		if views::is_directory(&info)
-			&& let Some(path) = file.path()
-		{
-			self.paste(Some(path));
+		if views::is_directory(&info) {
+			self.paste(Some(file));
 		}
 	}
 
@@ -537,7 +610,6 @@ impl Browser {
 			return;
 		};
 		desktop::set_text_clipboard(&text);
-		self.toast("Copied path to clipboard.");
 	}
 
 	fn toggle_selected_bookmark(self: &Rc<Self>) {
@@ -654,7 +726,7 @@ impl Browser {
 					browser.toast("Enter an absolute destination folder path.");
 					return;
 				}
-				let Some(destination) = gio::File::for_parse_name(value).path() else {
+				let Some(destination) = desktop::location_file(value).path() else {
 					return;
 				};
 				if archives.len() == 1 {
@@ -735,7 +807,13 @@ impl Browser {
 			return;
 		}
 		let stem = default_archive_stem(&selected, self.current().as_ref());
-		let archive = kairo_fs::unique_archive_path(&folder, &stem, format);
+		let archive = match kairo_fs::unique_archive_path(&folder, &stem, format) {
+			Ok(archive) => archive,
+			Err(error) => {
+				self.toast(&format!("Could not choose an archive name · {error}"));
+				return;
+			}
+		};
 		self.submit(
 			Job::Compress {
 				sources,
@@ -920,7 +998,7 @@ impl Browser {
 					browser.toast("Enter an absolute destination folder path.");
 					return;
 				}
-				let Some(folder) = gio::File::for_parse_name(value).path() else {
+				let Some(folder) = desktop::location_file(value).path() else {
 					return;
 				};
 				let total = sources.len();
@@ -1049,14 +1127,59 @@ impl Browser {
 	}
 
 	pub(super) fn submit(self: &Rc<Self>, job: Job, total: usize, label: &'static str) {
+		self.submit_with_result(job, total, label, |_| {});
+	}
+
+	pub(super) fn submit_with_result(
+		self: &Rc<Self>,
+		job: Job,
+		total: usize,
+		label: &'static str,
+		on_result: impl FnOnce(bool) + 'static,
+	) {
+		self.submit_work(FileWork::Local(job), total, label, on_result);
+	}
+
+	pub(super) fn submit_device_copy(self: &Rc<Self>, sources: Vec<gio::File>, folder: gio::File) {
+		let total = sources.len();
+		self.submit_work(
+			FileWork::DeviceCopy { sources, folder },
+			total,
+			"Copying",
+			|_| {},
+		);
+	}
+
+	fn undo_last(self: &Rc<Self>) {
+		if self.operation.borrow().is_some() {
+			return;
+		}
+		let changes = self.undo.borrow_mut().pop();
+		if let Some(changes) = changes {
+			let total = changes.len();
+			self.submit_work(FileWork::Undo(changes), total, "Undoing", |_| {});
+		}
+	}
+
+	fn submit_work(
+		self: &Rc<Self>,
+		work: FileWork,
+		total: usize,
+		label: &'static str,
+		on_result: impl FnOnce(bool) + 'static,
+	) {
 		if self.operation.borrow().is_some() {
 			self.toast("A file operation is already running.");
+			on_result(false);
 			return;
 		}
 
-		let clear_cut_after = matches!(job, Job::Transfer { moving: true, .. });
 		let cancel = gio::Cancellable::new();
-		let progress = Arc::new(Progress::default());
+		let progress = Arc::new(if matches!(work, FileWork::Local(_)) {
+			Progress::with_undo()
+		} else {
+			Progress::default()
+		});
 		self.operation.replace(Some(cancel.clone()));
 		self.progress.set_fraction(0.0);
 		self.progress.set_text(Some(label));
@@ -1096,36 +1219,70 @@ impl Browser {
 			#[weak(rename_to = browser)]
 			self,
 			async move {
-				let mut outcome = kairo_fs::run(job.clone(), cancel, progress).await;
+				let mut remaining_undo = None;
+				let (mut outcome, local_job) = match work {
+					FileWork::Local(job) => (
+						kairo_fs::run(job.clone(), cancel.clone(), progress.clone()).await,
+						Some(job),
+					),
+					FileWork::DeviceCopy { sources, folder } => (
+						kairo_fs::copy_files(sources, folder, cancel.clone(), progress.clone()).await,
+						None,
+					),
+					FileWork::Undo(changes) => {
+						let (outcome, remaining) =
+							kairo_fs::undo(changes, cancel.clone(), progress.clone()).await;
+						remaining_undo = Some(remaining);
+						(outcome, None)
+					}
+				};
 				timer.remove();
 
 				if outcome.permission_denied
+					&& !cancel.is_cancelled()
 					&& outcome.completed == 0
+					&& let Some(job) = local_job
 					&& let Some(session) = sudo::ensure_admin(
 						&browser,
 						"Enter your sudo password to complete this operation.",
 					)
 					.await
+					&& !cancel.is_cancelled()
 				{
 					browser.progress.set_text(Some(label));
 					browser.progress.set_fraction(0.5);
 					outcome = session.run_job(job).await;
 				}
 
+				{
+					let mut history = browser.undo.borrow_mut();
+					if let Some(remaining) = remaining_undo {
+						if !remaining.is_empty() {
+							history.push(remaining);
+						}
+					} else if outcome.completed > 0 {
+						let changes = progress.take_undo();
+						if changes.len() as u64 != outcome.completed {
+							history.clear();
+						}
+						if !changes.is_empty() {
+							if history.len() >= 30 {
+								history.remove(0);
+							}
+							history.push(changes);
+						}
+					}
+				}
+
 				browser.operation.take();
 				browser.progress.set_visible(false);
 
-				if clear_cut_after && outcome.completed > 0 {
-					desktop::clear_cut_clipboard();
-				}
-
+				on_result(outcome.error.is_none());
 				if let Some(error) = outcome.error {
 					browser.toast(&format!(
 						"{} of {total} completed · {error}",
 						outcome.completed
 					));
-				} else {
-					browser.toast(&format!("{} of {total} completed", outcome.completed));
 				}
 
 				if browser.loading.borrow().is_none() && outcome.completed > 0 {
