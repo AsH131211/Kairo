@@ -4,6 +4,8 @@
 
 Kairo is a Linux file manager built with Rust, GTK4 and libadwaita. Browse two folders side by side, queue copies, and extract large archives even when space is tight.
 
+[Download Kairo from GitHub Releases](https://github.com/AsH131211/Kairo/releases)
+
 ## Working with files
 
 - Open tabs in either pane, switch between grid and details views, and drag files between folders.
