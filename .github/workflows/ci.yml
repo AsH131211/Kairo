@@ -1,0 +1,26 @@
+name: Kairo
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build: default
+            args: --workspace
+          - build: minimal
+            args: -p kairo -p kairo-fs --no-default-features
+          - build: rar
+            args: --workspace --all-features
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust gtk4 libadwaita libarchive weston dbus adwaita-icon-theme noto-fonts
+      - uses: actions/checkout@v4
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets ${{ matrix.args }} -- -D warnings
+      - run: cargo test --locked ${{ matrix.args }}
+      - if: matrix.build == 'default'
+        run: bash tests/wayland.sh

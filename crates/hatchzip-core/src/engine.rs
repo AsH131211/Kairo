@@ -2842,6 +2842,7 @@ fn read_window(file: &mut File, written: u64) -> Result<Vec<u8>> {
 
 pub struct Progress {
 	pub on_bytes: Box<dyn Fn(u64) + Sync>,
+	pub on_entry: Box<dyn Fn(&Path) + Sync>,
 	pub on_commit: Box<dyn Fn(u64) + Sync>,
 }
 
@@ -3493,6 +3494,7 @@ impl Run<'_> {
 	) -> Result<Option<Extracted>> {
 		let unit_start = self.job.units[i].start;
 		let item = self.job.units[i].items[0].clone();
+		(self.progress.on_entry)(&item.path);
 		let dest = out.join(&item.path);
 		let part = part_path(&dest);
 		let at = self.job.resumed(i).cloned().unwrap_or(Resume {
@@ -3807,6 +3809,7 @@ impl Run<'_> {
 			}
 			match walk.next(BUF_SIZE)? {
 				Event::Entry { item, link, done } => {
+					(self.progress.on_entry)(&item.path);
 					if self.job.selection().is_some_and(|o| !picks(o, &item.path)) {
 						skipping = item.kind == Kind::File;
 						continue;
@@ -4188,6 +4191,7 @@ impl Run<'_> {
 		let flush_names = names_need_flush(&self.job, out);
 		if self.job.format.serial() {
 			let mut sink = DiskSink {
+				on_entry: &*self.progress.on_entry,
 				out,
 				stop: self.stop,
 				on_bytes,
@@ -4223,6 +4227,7 @@ impl Run<'_> {
 			.map_init(
 				|| {
 					let sink = DiskSink {
+						on_entry: &*self.progress.on_entry,
 						out,
 						stop: self.stop,
 						on_bytes,
@@ -5317,6 +5322,7 @@ pub(crate) fn link_on_the_way(out: &Path, rel: &Path) -> Option<PathBuf> {
 }
 
 struct DiskSink<'a> {
+	on_entry: &'a (dyn Fn(&Path) + Sync),
 	out: &'a Path,
 	stop: &'a AtomicBool,
 	on_bytes: &'a (dyn Fn(u64) + Sync),
@@ -5483,6 +5489,7 @@ impl DiskSink<'_> {
 	}
 
 	fn write(&mut self, index: usize, item: &Item, data: &mut dyn Read) -> Result<()> {
+		(self.on_entry)(&item.path);
 		let dest = self.out.join(&item.path);
 		let job = self.watch.job;
 		match &item.kind {

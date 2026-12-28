@@ -24,6 +24,29 @@ use crate::{
 	undo::{Identity, UndoChange},
 };
 
+#[derive(Clone)]
+pub struct ArchivePassword(zeroize::Zeroizing<String>);
+impl From<String> for ArchivePassword {
+	fn from(value: String) -> Self {
+		Self(zeroize::Zeroizing::new(value))
+	}
+}
+impl std::ops::Deref for ArchivePassword {
+	type Target = str;
+	fn deref(&self) -> &str {
+		&self.0
+	}
+}
+impl std::fmt::Debug for ArchivePassword {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("[redacted]")
+	}
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+	Finished(String),
+	Paused,
+}
 #[derive(Clone, Debug)]
 pub enum Job {
 	Create {
@@ -70,12 +93,25 @@ pub enum Job {
 		destination: PathBuf,
 		keep_archive: bool,
 		replace_existing: bool,
-		password: Option<String>,
+		password: Option<ArchivePassword>,
 	},
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conflict {
+	Skip,
+	KeepBoth,
+	Replace,
+	Cancel,
+}
 #[derive(Default)]
 pub struct Progress {
+	pub skipped: AtomicU64,
+	pub paused: std::sync::atomic::AtomicBool,
+	conflict: Option<Box<dyn Fn(PathBuf) -> Conflict + Send + Sync>>,
+	pub(crate) notice: Mutex<Option<Notice>>,
+	pub entry: Mutex<Option<PathBuf>>,
+	pub initial_bytes: AtomicU64,
 	pub completed: AtomicU64,
 	pub bytes: AtomicU64,
 	pub total_bytes: AtomicU64,
@@ -83,6 +119,14 @@ pub struct Progress {
 }
 
 impl Progress {
+	pub fn on_conflict(&mut self, handler: impl Fn(PathBuf) -> Conflict + Send + Sync + 'static) {
+		self.conflict = Some(Box::new(handler));
+	}
+	pub(crate) fn checkpoint(&self, cancel: &gio::Cancellable) {
+		while self.paused.load(Ordering::Relaxed) && !cancel.is_cancelled() {
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+	}
 	pub fn with_undo() -> Self {
 		Self {
 			undo: Some(Mutex::default()),
@@ -115,6 +159,7 @@ impl Progress {
 
 #[derive(Clone, Debug)]
 pub struct Outcome {
+	pub notice: Option<Notice>,
 	pub completed: u64,
 	pub error: Option<String>,
 	pub permission_denied: bool,
@@ -129,6 +174,7 @@ pub async fn run(
 	let result = gio::spawn_blocking(move || execute(job, &cancel, &worker_progress)).await;
 
 	Outcome {
+		notice: progress.notice.lock().unwrap().take(),
 		completed: progress.completed.load(Ordering::Relaxed),
 		error: match &result {
 			Ok(Ok(())) => None,
@@ -144,6 +190,7 @@ pub(crate) fn run_blocking(job: Job) -> Outcome {
 	let cancel = gio::Cancellable::new();
 	let result = execute(job, &cancel, &progress);
 	Outcome {
+		notice: progress.notice.lock().unwrap().take(),
 		completed: progress.completed.load(Ordering::Relaxed),
 		error: result.as_ref().err().map(|e| e.message.clone()),
 		permission_denied: matches!(result, Err(error) if error.permission_denied),
@@ -246,6 +293,7 @@ impl OpError {
 
 fn execute(job: Job, cancel: &gio::Cancellable, progress: &Arc<Progress>) -> Result<(), OpError> {
 	let cancelled = || {
+		progress.checkpoint(cancel);
 		cancel
 			.set_error_if_cancelled()
 			.map_err(|error| OpError::msg(error.to_string()))
@@ -296,24 +344,96 @@ fn execute(job: Job, cancel: &gio::Cancellable, progress: &Arc<Progress>) -> Res
 				let name = source
 					.file_name()
 					.ok_or_else(|| OpError::msg("The root cannot be transferred"))?;
-				let target = folder.join(name);
-
-				let description = || format!("{} → {}", source.display(), target.display());
-				if moving {
-					match rename_exclusive(&source, &target) {
-						Ok(()) => {}
-						Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
-							move_across_mounts(&source, &target, cancel, progress)
-								.map_err(|error| OpError::msg(format!("{} · {error}", description())))?;
+				let mut target = folder.join(name);
+				let mut backup = None;
+				if let Some(resolve) = &progress.conflict
+					&& let Ok(existing) = fs::symlink_metadata(&target)
+				{
+					let choice = resolve(target.clone());
+					cancelled()?;
+					match choice {
+						Conflict::Cancel => return Err(OpError::msg("Transfer cancelled")),
+						Conflict::Skip => {
+							progress.skipped.fetch_add(1, Ordering::Relaxed);
+							continue;
 						}
-						Err(error) => return Err(OpError::io(description(), error)),
+						Conflict::KeepBoth => {
+							target = unique_copy_path(
+								&folder,
+								name,
+								fs::symlink_metadata(&source).is_ok_and(|m| m.is_dir()),
+							)
+							.map_err(|e| OpError::io(folder.display(), e))?;
+						}
+						Conflict::Replace => {
+							let src =
+								fs::symlink_metadata(&source).map_err(|e| OpError::io(source.display(), e))?;
+							if (src.dev(), src.ino()) == (existing.dev(), existing.ino())
+								|| (existing.is_dir()
+									&& is_same_or_descendant(&target, source.parent().unwrap_or(&source))
+										.map_err(OpError::msg)?)
+								|| (src.is_dir()
+									&& is_same_or_descendant(&source, &folder).map_err(OpError::msg)?)
+							{
+								return Err(OpError::msg(
+									"Cannot replace an item with itself or its contents",
+								));
+							}
+							let old = unique_copy_path(&folder, name, existing.is_dir())
+								.map_err(|e| OpError::io(folder.display(), e))?;
+							rename_exclusive(&target, &old).map_err(|e| OpError::io(target.display(), e))?;
+							if !fs::symlink_metadata(&old)
+								.is_ok_and(|m| (m.dev(), m.ino()) == (existing.dev(), existing.ino()))
+							{
+								let _ = rename_exclusive(&old, &target);
+								return Err(OpError::msg(format!(
+									"Destination changed during replacement · check {}",
+									old.display()
+								)));
+							}
+							backup = Some(old);
+						}
 					}
-					progress.record_undo(|| UndoChange::moved(source, target));
-				} else {
-					copy(&source, &target, cancel, progress, false, |_| Ok(()))
-						.map_err(|error| OpError::from_str_error(format!("{} · {error}", description())))?;
-					progress.record_undo(|| UndoChange::created(target));
 				}
+				let transfer = (|| -> Result<(), OpError> {
+					let description = || format!("{} → {}", source.display(), target.display());
+					if moving {
+						match rename_exclusive(&source, &target) {
+							Ok(()) => {}
+							Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+								move_across_mounts(&source, &target, cancel, progress)
+									.map_err(|error| OpError::msg(format!("{} · {error}", description())))?;
+							}
+							Err(error) => return Err(OpError::io(description(), error)),
+						}
+					} else {
+						copy(&source, &target, cancel, progress, false, |_| Ok(()))
+							.map_err(|error| OpError::from_str_error(format!("{} · {error}", description())))?;
+					}
+					Ok(())
+				})();
+				if let Err(mut error) = transfer {
+					if let Some(old) = backup
+						&& let Err(e) = rename_exclusive(&old, &target)
+					{
+						error
+							.message
+							.push_str(&format!(" · Previous item kept at {} · {e}", old.display()));
+					}
+					return Err(error);
+				}
+				progress.record_undo(|| {
+					let change = if moving {
+						UndoChange::moved(source, target.clone())
+					} else {
+						UndoChange::created(target.clone())
+					}?;
+					if let Some(old) = backup {
+						change.with_backup(old, target)
+					} else {
+						Some(change)
+					}
+				});
 				completed();
 			}
 		}
@@ -752,8 +872,16 @@ pub(crate) fn move_across_mounts(
 	let staging = private_staging(parent, "move").map_err(|error| error.to_string())?;
 	let payload = staging.join("payload");
 
+	let mut published = None;
 	let result = copy(source, target, cancel, progress, true, |staged| {
 		sync_copied_tree(staged, cancel).map_err(|error| error.to_string())?;
+		verify_copy(source, staged, cancel, progress)
+			.map_err(|e| format!("Verifying {} · {e}", target.display()))?;
+		let target_mount = mount_id(staged).map_err(|e| e.to_string())?;
+		published = Some((
+			target_mount,
+			snapshot_move_source(staged, target_mount, cancel, true)?,
+		));
 		if original != snapshot_move_source(source, mount, cancel, false)? {
 			return Err("The source changed while it was being copied".into());
 		}
@@ -798,6 +926,13 @@ pub(crate) fn move_across_mounts(
 			"Copied to the destination and kept the original because it changed during the move".into(),
 		);
 	}
+	let (target_mount, expected) = published.expect("copy validated before publication");
+	if !snapshot_move_source(target, target_mount, cancel, true)
+		.is_ok_and(|snapshot| snapshot == expected)
+	{
+		restore_staged_source(&staging, &payload, source).map_err(|e| e.to_string())?;
+		return Err("Destination changed or transfer cancelled · original kept".into());
+	}
 	// The source is already backed by a synced destination. Remove the private original,
 	// including user-owned read-only directories that need their mode relaxed to unlink children.
 	remove_private_staging(&staging).map_err(|error| {
@@ -809,6 +944,66 @@ pub(crate) fn move_across_mounts(
 	})
 }
 
+fn verify_copy(
+	source: &Path,
+	target: &Path,
+	cancel: &gio::Cancellable,
+	progress: &Progress,
+) -> io::Result<()> {
+	use std::io::Read;
+	let mismatch = || io::Error::other("Copied data differs from the original");
+	let mut pending = vec![(source.to_owned(), target.to_owned())];
+	let mut a = vec![0; 256 * 1024];
+	let mut b = vec![0; a.len()];
+	while let Some((src, dst)) = pending.pop() {
+		progress.checkpoint(cancel);
+		if cancel.is_cancelled() {
+			return Err(io::Error::other("Verification cancelled"));
+		}
+		let from = fs::symlink_metadata(&src)?;
+		let to = fs::symlink_metadata(&dst)?;
+		if from.file_type() != to.file_type() {
+			return Err(mismatch());
+		}
+		if from.is_dir() {
+			for item in fs::read_dir(src)? {
+				let item = item?;
+				pending.push((item.path(), dst.join(item.file_name())));
+			}
+		} else if from.is_symlink() {
+			if fs::read_link(src)? != fs::read_link(dst)? {
+				return Err(mismatch());
+			}
+		} else {
+			if !from.is_file() || from.len() != to.len() {
+				return Err(mismatch());
+			}
+			let open = |p| {
+				OpenOptions::new()
+					.read(true)
+					.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+					.open(p)
+			};
+			let mut left = open(src)?;
+			let mut right = open(dst)?;
+			loop {
+				progress.checkpoint(cancel);
+				if cancel.is_cancelled() {
+					return Err(io::Error::other("Verification cancelled"));
+				}
+				let n = left.read(&mut a)?;
+				if n == 0 {
+					break;
+				}
+				right.read_exact(&mut b[..n])?;
+				if a[..n] != b[..n] {
+					return Err(mismatch());
+				}
+			}
+		}
+	}
+	Ok(())
+}
 fn sync_copied_tree(path: &Path, cancel: &gio::Cancellable) -> io::Result<()> {
 	if cancel.is_cancelled() {
 		return Err(io::Error::other("Operation was cancelled"));
@@ -893,6 +1088,8 @@ fn copy_leaf(
 		let link_target = fs::read_link(source).map_err(|error| error.to_string())?;
 		return symlink(link_target, staged).map_err(|error| error.to_string());
 	}
+	*progress.entry.lock().unwrap() = Some(source.to_owned());
+	progress.checkpoint(cancel);
 	let mut flags = gio::FileCopyFlags::NOFOLLOW_SYMLINKS;
 	if moving {
 		flags |= gio::FileCopyFlags::ALL_METADATA;
@@ -903,6 +1100,7 @@ fn copy_leaf(
 			flags,
 			Some(cancel),
 			Some(&mut |bytes: i64, total: i64| {
+				progress.checkpoint(cancel);
 				progress.bytes.store(bytes.max(0) as u64, Ordering::Relaxed);
 				progress
 					.total_bytes

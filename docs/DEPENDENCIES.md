@@ -11,7 +11,7 @@ cargo build --workspace --locked
 cargo run --locked
 ```
 
-Rust 1.85 is the manifest baseline. Local validation uses Rust 1.98.1. Install a C toolchain, pkg-config, and the GTK4, libadwaita and GLib/GIO development packages for your distribution. A Wayland or X11 session is needed to open a window. Desktop icon themes and a working default-association service provide icons and launching. GVfs may be required by the desktop for browsing special locations such as `trash:///`.
+Rust 1.88 is the baseline for Kairo without HatchZip because it uses let chains. Default and workspace builds require Rust 1.93 or newer. Local validation uses Rust 1.98.1. Install a C toolchain, pkg-config, and the GTK4, libadwaita and GLib/GIO development packages for your distribution. A Wayland or X11 session is needed to open a window. Desktop icon themes and a working default-association service provide icons and launching. GVfs may be required by the desktop for browsing special locations such as `trash:///`.
 
 | Dependency | Locked Rust binding | System library observed |
 | --- | --- | --- |

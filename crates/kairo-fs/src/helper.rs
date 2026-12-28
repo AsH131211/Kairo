@@ -507,7 +507,7 @@ impl AdminSession {
 			io: &mut pipe.stdin,
 			closed: &self.closed,
 		};
-		let result = write_frame(&mut input, &req.encode())
+		let result = write_frame(&mut input, &zeroize::Zeroizing::new(req.encode()))
 			.and_then(|()| input.flush())
 			.and_then(|()| {
 				read_frame(&mut Interruptible {
@@ -608,21 +608,25 @@ impl AdminSession {
 				message,
 				permission_denied,
 			})) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some(message),
 				permission_denied,
 			},
 			Ok(Ok(_)) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some("Unexpected response from administrator helper".into()),
 				permission_denied: false,
 			},
 			Ok(Err(error)) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some(error),
 				permission_denied: false,
 			},
 			Err(_) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some("Administrator helper task aborted".into()),
 				permission_denied: false,
@@ -652,7 +656,7 @@ pub fn helper_main() -> glib::ExitCode {
 pub fn serve_loop(reader: &mut impl Read, writer: &mut impl Write) {
 	let context = glib::MainContext::new();
 	while let Ok(Some(frame)) = read_frame(reader) {
-		let req = match Request::decode(&frame) {
+		let req = match Request::decode(&zeroize::Zeroizing::new(frame)) {
 			Ok(req) => req,
 			Err(error) => {
 				let resp = Response::Error {
@@ -1174,6 +1178,14 @@ impl Response {
 				enc.u64(outcome.completed);
 				enc.opt_str(outcome.error.as_deref());
 				enc.bool(outcome.permission_denied);
+				match &outcome.notice {
+					None => enc.u8(0),
+					Some(crate::Notice::Paused) => enc.u8(1),
+					Some(crate::Notice::Finished(msg)) => {
+						enc.u8(2);
+						enc.str(msg);
+					}
+				}
 			}
 			Self::Ok => enc.u8(6),
 			Self::Error {
@@ -1214,6 +1226,12 @@ impl Response {
 				completed: dec.u64()?,
 				error: dec.opt_str()?,
 				permission_denied: dec.bool()?,
+				notice: match dec.u8()? {
+					0 => None,
+					1 => Some(crate::Notice::Paused),
+					2 => Some(crate::Notice::Finished(dec.str()?)),
+					_ => return Err("Invalid operation notice".into()),
+				},
 			})),
 			6 => Ok(Self::Ok),
 			7 => Ok(Self::Error {
@@ -1375,7 +1393,7 @@ fn decode_job(dec: &mut Decoder<'_>) -> Result<Job, String> {
 			destination: dec.path()?,
 			keep_archive: dec.bool()?,
 			replace_existing: dec.bool()?,
-			password: dec.opt_str()?,
+			password: dec.opt_str()?.map(Into::into),
 		}),
 		other => Err(format!("Unknown job tag {other}")),
 	}

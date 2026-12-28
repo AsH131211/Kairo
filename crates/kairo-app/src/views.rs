@@ -3,18 +3,41 @@ use std::{cell::RefCell, rc::Rc};
 use adw::prelude::*;
 use gtk::glib::{self, clone};
 
+mod thumbnails;
 pub struct Entry {
+	thumbnail: Option<std::path::PathBuf>,
 	pub info: gio::FileInfo,
-	pub folded_name: glib::GString,
+	pub location: Option<gio::File>,
 	pub sort_name: glib::FilenameCollationKey,
 }
 
 impl Entry {
+	pub fn in_folder(info: gio::FileInfo, folder: &gio::File) -> glib::BoxedAnyObject {
+		let thumbnail = if !info.is_symlink()
+			&& info.file_type() == gio::FileType::Regular
+			&& info.size() <= 32 * 1024 * 1024
+			&& matches!(
+				info.content_type().as_deref(),
+				Some("image/png" | "image/jpeg")
+			) {
+			folder.child(info.name()).path()
+		} else {
+			None
+		};
+		let entry = Self::wrap(info);
+		entry.borrow_mut::<Entry>().thumbnail = thumbnail;
+		entry
+	}
 	pub fn wrap(info: gio::FileInfo) -> glib::BoxedAnyObject {
+		Self::at(info, None)
+	}
+
+	pub fn at(info: gio::FileInfo, location: Option<gio::File>) -> glib::BoxedAnyObject {
 		let name = info.display_name();
 		glib::BoxedAnyObject::new(Self {
+			thumbnail: None,
 			info,
-			folded_name: glib::casefold(&name),
+			location,
 			sort_name: glib::FilenameCollationKey::from(name),
 		})
 	}
@@ -104,14 +127,21 @@ impl ItemMap {
 	}
 }
 
-pub fn grid(selection: &gtk::MultiSelection) -> (gtk::GridView, ItemMap) {
+pub fn grid(selection: &gtk::MultiSelection, zoom: &gtk::Adjustment) -> (gtk::GridView, ItemMap) {
 	let map = ItemMap::default();
 	let factory = gtk::SignalListItemFactory::new();
-	factory.connect_setup(|_, item| {
+	let zoom = zoom.clone();
+	factory.connect_setup(move |_, item| {
 		let item = item.downcast_ref::<gtk::ListItem>().unwrap();
 		let icon = gtk::Image::new();
-		icon.set_pixel_size(48);
+		zoom
+			.bind_property("value", &icon, "pixel-size")
+			.sync_create()
+			.transform_to(|_, value: f64| Some(value as i32))
+			.build();
+
 		let text = label(0.5);
+		text.set_yalign(0.0);
 		text.set_width_chars(11);
 		text.set_max_width_chars(15);
 		text.set_single_line_mode(false);
@@ -119,7 +149,7 @@ pub fn grid(selection: &gtk::MultiSelection) -> (gtk::GridView, ItemMap) {
 		text.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 		text.set_lines(2);
 		text.set_justify(gtk::Justification::Center);
-		let tile = gtk::Box::new(gtk::Orientation::Vertical, 10);
+		let tile = gtk::Box::new(gtk::Orientation::Vertical, 7);
 		tile.append(&icon);
 		tile.append(&text);
 		item.set_child(Some(&tile));
@@ -133,9 +163,12 @@ pub fn grid(selection: &gtk::MultiSelection) -> (gtk::GridView, ItemMap) {
 			let tile = item.child().and_downcast::<gtk::Box>().unwrap();
 			let icon = tile.first_child().and_downcast::<gtk::Image>().unwrap();
 			let text = tile.last_child().and_downcast::<gtk::Label>().unwrap();
-			let entry = entry.borrow::<Entry>();
-			bind_name(&entry.info, &icon, &text);
-			tile.set_tooltip_text(Some(&entry.info.display_name()));
+			let data = entry.borrow::<Entry>();
+			bind_name(&data.info, &icon, &text);
+			if let Some(path) = &data.thumbnail {
+				thumbnails::request(path, &data.info, &icon, item, &entry);
+			}
+			tile.set_tooltip_text(Some(&data.info.display_name()));
 
 			map.register(tile.upcast_ref(), item);
 		}
@@ -148,18 +181,26 @@ pub fn grid(selection: &gtk::MultiSelection) -> (gtk::GridView, ItemMap) {
 	(grid, map)
 }
 
-pub fn details(selection: &gtk::MultiSelection) -> (gtk::ColumnView, ItemMap) {
+pub fn details(
+	selection: &gtk::MultiSelection,
+	zoom: &gtk::Adjustment,
+) -> (gtk::ColumnView, ItemMap) {
 	let view = gtk::ColumnView::new(Some(selection.clone()));
 	view.add_css_class("kairo-details");
 	view.set_enable_rubberband(true);
 
 	let map = ItemMap::default();
 	let factory = gtk::SignalListItemFactory::new();
-	factory.connect_setup(|_, item| {
+	let zoom = zoom.clone();
+	factory.connect_setup(move |_, item| {
 		let item = item.downcast_ref::<gtk::ListItem>().unwrap();
 		let row = gtk::Box::new(gtk::Orientation::Horizontal, 9);
 		let icon = gtk::Image::new();
-		icon.set_pixel_size(20);
+		zoom
+			.bind_property("value", &icon, "pixel-size")
+			.sync_create()
+			.transform_to(|_, value: f64| Some((value / 3.0).round() as i32))
+			.build();
 		row.append(&icon);
 		let text = label(0.0);
 		text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -175,8 +216,11 @@ pub fn details(selection: &gtk::MultiSelection) -> (gtk::ColumnView, ItemMap) {
 			let row = item.child().and_downcast::<gtk::Box>().unwrap();
 			let icon = row.first_child().and_downcast::<gtk::Image>().unwrap();
 			let text = row.last_child().and_downcast::<gtk::Label>().unwrap();
-			let entry = entry.borrow::<Entry>();
-			bind_name(&entry.info, &icon, &text);
+			let data = entry.borrow::<Entry>();
+			bind_name(&data.info, &icon, &text);
+			if let Some(path) = &data.thumbnail {
+				thumbnails::request(path, &data.info, &icon, item, &entry);
+			}
 
 			map.register(row.upcast_ref(), item);
 		}
@@ -238,6 +282,7 @@ fn column(
 	factory.connect_setup(move |_, item| {
 		let item = item.downcast_ref::<gtk::ListItem>().unwrap();
 		let text = label(xalign);
+		text.add_css_class("kairo-metadata");
 		text.set_margin_start(6);
 		text.set_margin_end(6);
 		text.set_max_width_chars(25);

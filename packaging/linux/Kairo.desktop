@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kairo
+Comment=Browse files, folders, and drives
+Exec=kairo %U
+Icon=kairo
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=io.github.kairo.FileManager

@@ -197,6 +197,7 @@ fn child_run(root: &Path, relocated: &Path, set: Fixture, action: &str) {
 		stop: &AtomicBool::new(false),
 		progress: Progress {
 			on_bytes: Box::new(|_| {}),
+			on_entry: Box::new(|_| {}),
 			on_commit: Box::new(|_| {}),
 		},
 		keep_free: 0,
@@ -418,7 +419,7 @@ fn partial_batch(
 
 fn fixture(root: &Path, relocated: Option<&Path>, set: Fixture) -> BTreeMap<PathBuf, Vec<u8>> {
 	let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
-		.join("../cli/tests/fixtures/rar")
+		.join("tests/fixtures/rar")
 		.join(set.folder);
 	let mut before = BTreeMap::new();
 	for entry in fs::read_dir(fixtures).unwrap() {

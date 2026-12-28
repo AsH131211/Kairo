@@ -1,13 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/kairo-app", "crates/kairo-fs"]
-exclude = ["crates/hatchzip-core"]
+members = ["crates/kairo-app", "crates/kairo-fs", "crates/hatchzip-core"]
 default-members = ["crates/kairo-app"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 
 [workspace.dependencies]

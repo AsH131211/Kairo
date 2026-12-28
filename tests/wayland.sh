@@ -18,9 +18,18 @@ weston --backend=headless --renderer=pixman --fake-seat --width=1280 --height=80
     --log="$runtime/weston.log" -- /usr/bin/bash -c '
         cargo build --locked --offline -p kairo &&
         dbus-run-session -- cargo test --locked --offline -p kairo browsing_on_wayland -- --ignored --nocapture || exit
+        dbus-run-session -- cargo test --locked --offline -p kairo split_view_on_wayland -- --ignored --nocapture || exit
+        if [[ ${KAIRO_BENCH:-0} == 1 ]]; then
+            dbus-run-session -- cargo test --locked --offline -p kairo large_directory_on_wayland -- --ignored --nocapture || exit
+        fi
         if [[ ${KAIRO_TEST_GVFS:-0} == 1 ]]; then
             env -u GIO_USE_VFS GVFS_DISABLE_FUSE=1 dbus-run-session -- \
                 cargo test --locked --offline -p kairo devices_on_wayland -- --ignored --nocapture || exit
+            trash_fixture="$KAIRO_TEST_ROOT/trash-check"
+            mkdir -p "$trash_fixture/data"
+            env -u GIO_USE_VFS GVFS_DISABLE_FUSE=1 KAIRO_TEST_ROOT="$trash_fixture" \
+                XDG_DATA_HOME="$trash_fixture/data" dbus-run-session -- \
+                cargo test --locked --offline -p kairo empty_trash_on_wayland -- --ignored --nocapture || exit
         fi
         touch "$KAIRO_TEST_ROOT/passed"
     ' 2>"$runtime/session.log"

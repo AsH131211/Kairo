@@ -24,7 +24,7 @@ impl Identity {
 	}
 }
 
-pub struct UndoChange(UndoAction);
+pub struct UndoChange(UndoAction, Option<Box<UndoChange>>);
 
 enum UndoAction {
 	Created {
@@ -43,20 +43,34 @@ enum UndoAction {
 }
 
 impl UndoChange {
+	/// Ignore old actions targeting files consumed by a later permanent operation.
+	pub fn removed_by(&self, removed: &[PathBuf], emptied_trash: bool) -> bool {
+		match &self.0 {
+			UndoAction::Trashed { .. } => emptied_trash,
+			UndoAction::Created { path, .. } | UndoAction::Moved { to: path, .. } => {
+				removed.iter().any(|root| path.starts_with(root))
+			}
+		}
+	}
+
 	pub(crate) fn created(path: PathBuf) -> Option<Self> {
 		let snapshot = snapshot(&path).ok()?;
-		Some(Self(UndoAction::Created { path, snapshot }))
+		Some(Self(UndoAction::Created { path, snapshot }, None))
 	}
 
 	pub(crate) fn moved(from: PathBuf, to: PathBuf) -> Option<Self> {
 		let identity = Identity::read(&to).ok()?;
-		Some(Self(UndoAction::Moved { from, to, identity }))
+		Some(Self(UndoAction::Moved { from, to, identity }, None))
 	}
 
 	pub(crate) fn trashed(path: PathBuf, identity: Identity) -> Self {
-		Self(UndoAction::Trashed { path, identity })
+		Self(UndoAction::Trashed { path, identity }, None)
 	}
 
+	pub(crate) fn with_backup(mut self, old: PathBuf, target: PathBuf) -> Option<Self> {
+		self.1 = Some(Box::new(Self::moved(target, old)?));
+		Some(self)
+	}
 	fn apply(&self, cancel: &gio::Cancellable, progress: &Progress) -> Result<(), String> {
 		match &self.0 {
 			UndoAction::Created {
@@ -160,7 +174,10 @@ pub async fn undo(
 			if let Err(error) = change.apply(&cancel, &progress) {
 				break Some(error);
 			}
-			changes.pop();
+			if let Some(backup) = changes.pop().unwrap().1 {
+				changes.push(*backup);
+				continue;
+			}
 			progress.completed.fetch_add(1, Ordering::Relaxed);
 		};
 		(error, changes)
@@ -176,6 +193,7 @@ pub async fn undo(
 		Outcome {
 			completed: completed.completed.load(Ordering::Relaxed),
 			error,
+			notice: None,
 			permission_denied: false,
 		},
 		remaining,

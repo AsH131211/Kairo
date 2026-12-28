@@ -6,10 +6,16 @@ mod drag_drop;
 #[cfg(feature = "hatchzip")]
 mod hatchzip;
 mod open_with;
+mod panes;
 mod properties;
+mod queue;
+mod search;
+mod settings;
 mod share;
 mod sidebar;
 mod sudo;
+mod tabs;
+mod watch;
 
 use std::{
 	cell::{Cell, RefCell},
@@ -24,14 +30,42 @@ use gtk::{glib, glib::clone};
 
 use crate::{history::History, views};
 
+struct WindowState {
+	paned: gtk::Paned,
+	searches: gtk::Stack,
+	active: RefCell<std::rc::Weak<Browser>>,
+	split: adw::OverlaySplitView,
+	places: gtk::Box,
+	devices: gtk::Box,
+	sidebar_targets: RefCell<Vec<drag_drop::SidebarTarget>>,
+	volume_watch: RefCell<Option<devices::VolumeWatch>>,
+	bookmarks: gtk::Box,
+	bookmark_drop: gtk::Box,
+	saved: RefCell<Option<Vec<gio::File>>>,
+	saving: Cell<bool>,
+	undo: RefCell<Vec<Vec<kairo_fs::UndoChange>>>,
+}
+
 struct Browser {
+	shared: Rc<WindowState>,
+	peer: RefCell<std::rc::Weak<Browser>>,
+	actions: gio::SimpleActionGroup,
+	sort_controls: gtk::Box,
+	compact_sort: gtk::MenuButton,
 	app: glib::WeakRef<adw::Application>,
 	window: glib::WeakRef<adw::ApplicationWindow>,
+	running: RefCell<Option<queue::Running>>,
+	failed: RefCell<std::collections::HashSet<PathBuf>>,
+	queue: queue::Queue,
+	watch: watch::Watch,
+	tabs: tabs::Tabs,
 	history: RefCell<History>,
 	loading: RefCell<Option<glib::JoinHandle<()>>>,
+	refresh_pending: Cell<bool>,
 	visit: Cell<u64>,
 	open_selection: RefCell<Option<PathBuf>>,
 	entries: gio::ListStore,
+	sorted: gtk::SortListModel,
 	selection: gtk::MultiSelection,
 	breadcrumbs: gtk::Box,
 	view: gtk::Stack,
@@ -48,27 +82,25 @@ struct Browser {
 	sort: gtk::DropDown,
 	descending: gtk::ToggleButton,
 	toggle_view: gtk::Button,
-	search: gtk::SearchBar,
-	split: adw::OverlaySplitView,
-	places: gtk::Box,
-	devices: gtk::Box,
-	sidebar_targets: RefCell<Vec<drag_drop::SidebarTarget>>,
-	volume_watch: RefCell<Option<devices::VolumeWatch>>,
-	bookmarks: gtk::Box,
-	saved: RefCell<Option<Vec<gio::File>>>,
-	saving: Cell<bool>,
+	address: gtk::Entry,
+	path_mode: gtk::Stack,
+	search: gtk::SearchEntry,
+	search_results: search::SearchResults,
+	pages: gtk::Stack,
+	zoom: gtk::Adjustment,
+	preferences: Cell<settings::Preferences>,
 	status: gtk::Label,
 	empty: adw::StatusPage,
 	spinner: gtk::Spinner,
 	toasts: adw::ToastOverlay,
 	progress: gtk::ProgressBar,
 	operation: RefCell<Option<gio::Cancellable>>,
-	undo: RefCell<Vec<Vec<kairo_fs::UndoChange>>>,
 	external_file_clipboard: Cell<bool>,
 	clipboard_read: RefCell<Option<glib::JoinHandle<()>>>,
 	admin: RefCell<Option<Arc<kairo_fs::AdminSession>>>,
 	admin_temp_dirs: RefCell<Vec<PathBuf>>,
 	admin_button: gtk::Button,
+	empty_trash_button: gtk::Button,
 	#[cfg(feature = "hatchzip")]
 	prefer_hatchzip: Cell<bool>,
 }
@@ -103,53 +135,108 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		.build();
 	window.add_css_class("kairo");
 
+	let header = adw::HeaderBar::new();
+	header.add_css_class("kairo-header");
+	let sidebar_toggle = toggle("sidebar-show-symbolic", "Show or hide sidebar");
+	sidebar_toggle.set_valign(gtk::Align::Center);
+	header.pack_start(&sidebar_toggle);
+	let searches = gtk::Stack::new();
+	searches.set_valign(gtk::Align::Center);
+	header.set_title_widget(Some(&searches));
+
+	let menu = gtk::MenuButton::builder()
+		.icon_name("open-menu-symbolic")
+		.tooltip_text("File actions")
+		.menu_model(&actions::menu())
+		.build();
+	menu.set_valign(gtk::Align::Center);
+	header.pack_end(&menu);
+	let split = adw::OverlaySplitView::builder()
+		.min_sidebar_width(218.0)
+		.max_sidebar_width(254.0)
+		.sidebar_width_fraction(0.21)
+		.build();
+	split
+		.bind_property("show-sidebar", &sidebar_toggle, "active")
+		.bidirectional()
+		.sync_create()
+		.build();
+	let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+		adw::BreakpointConditionLengthType::MaxWidth,
+		760.0,
+		adw::LengthUnit::Sp,
+	));
+	compact.add_setters(&[(&split, "collapsed", true), (&split, "show-sidebar", false)]);
+	let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+	paned.add_css_class("kairo-panes");
+	paned.set_shrink_start_child(false);
+	paned.set_shrink_end_child(false);
+	compact.add_setters(&[(&paned, "orientation", gtk::Orientation::Vertical)]);
+	window.add_breakpoint(compact);
+
+	let shared = Rc::new(WindowState {
+		paned,
+		searches,
+		active: RefCell::default(),
+		split,
+		places: gtk::Box::new(gtk::Orientation::Vertical, 2),
+		devices: gtk::Box::new(gtk::Orientation::Vertical, 2),
+		sidebar_targets: RefCell::default(),
+		volume_watch: RefCell::default(),
+		bookmarks: gtk::Box::new(gtk::Orientation::Vertical, 2),
+		bookmark_drop: gtk::Box::new(gtk::Orientation::Horizontal, 8),
+		saved: RefCell::default(),
+		saving: Cell::new(false),
+		undo: RefCell::default(),
+	});
+	let browser = build_pane(app, &window, &shared);
+	shared.paned.set_start_child(Some(&browser.toasts));
+	shared.split.set_sidebar(Some(&browser.sidebar()));
+	shared.split.set_content(Some(&shared.paned));
+
+	let content = adw::ToolbarView::new();
+	content.add_top_bar(&header);
+	content.set_top_bar_style(adw::ToolbarStyle::Flat);
+	content.set_content(Some(&shared.split));
+	window.set_content(Some(&content));
+
+	browser.watch_devices();
+	Browser::install_shortcuts(app, &window);
+	panes::install(&window, &browser);
+	(window, browser)
+}
+
+fn build_pane(
+	app: &adw::Application,
+	window: &adw::ApplicationWindow,
+	shared: &Rc<WindowState>,
+) -> Rc<Browser> {
+	let actions = gio::SimpleActionGroup::new();
+	let preferences = settings::Preferences::load();
 	let entries = gio::ListStore::new::<glib::BoxedAnyObject>();
 	let search = gtk::SearchEntry::builder()
-		.placeholder_text("Find in this folder")
-		.width_chars(24)
-		.hexpand(true)
+		.placeholder_text("Search files")
+		.tooltip_text("Search everywhere (Ctrl+F)")
+		.width_chars(8)
+		.max_width_chars(34)
+		.search_delay(300)
 		.build();
-	search.update_property(&[gtk::accessible::Property::Label("Find in this folder")]);
-	let search_bar = gtk::SearchBar::builder()
-		.show_close_button(true)
-		.child(&search)
-		.build();
-	search_bar.connect_entry(&search);
-	search_bar.connect_search_mode_enabled_notify(clone!(
-		#[weak]
-		search,
-		move |bar| {
-			if !bar.is_search_mode() {
-				search.set_text("");
-			}
-		}
-	));
-	let show_hidden = Rc::new(Cell::new(false));
-	let query = Rc::new(RefCell::new(String::new()));
+	search.update_property(&[gtk::accessible::Property::Label("Search files everywhere")]);
+	search.add_css_class("kairo-search-field");
+	let show_hidden = Rc::new(Cell::new(preferences.show_hidden));
 	let filter = gtk::CustomFilter::new(clone!(
 		#[strong]
 		show_hidden,
-		#[strong]
-		query,
 		move |object| {
 			let entry = object
 				.downcast_ref::<glib::BoxedAnyObject>()
 				.unwrap()
 				.borrow::<views::Entry>();
-			(show_hidden.get() || !entry.info.is_hidden())
-				&& entry.folded_name.contains(query.borrow().as_str())
+			entry.location.is_some() || show_hidden.get() || !entry.info.is_hidden()
 		}
 	));
 	let filtered = gtk::FilterListModel::new(Some(entries.clone()), Some(filter.clone()));
 	filtered.set_incremental(true);
-	search.connect_search_changed(clone!(
-		#[weak]
-		filter,
-		move |search| {
-			*query.borrow_mut() = glib::casefold(search.text()).into();
-			filter.changed(gtk::FilterChange::Different);
-		}
-	));
 
 	let sort = gtk::DropDown::from_strings(&["Name", "Size", "Type", "Modified"]);
 	sort.set_tooltip_text(Some("Sort by"));
@@ -209,7 +296,7 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		#[weak]
 		sorter,
 		#[weak]
-		window,
+		actions,
 		move |sort| {
 			let selected = sort.selected();
 			sort_field.set(selected);
@@ -220,7 +307,7 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 				3 => "modified",
 				_ => "name",
 			};
-			if let Some(action) = window
+			if let Some(action) = actions
 				.lookup_action("sort-by")
 				.and_downcast::<gio::SimpleAction>()
 			{
@@ -232,7 +319,7 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		#[weak]
 		sorter,
 		#[weak]
-		window,
+		actions,
 		move |button| {
 			let (icon, label) = if button.is_active() {
 				(
@@ -250,7 +337,7 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 			button.update_property(&[gtk::accessible::Property::Label(label)]);
 			reverse.set(button.is_active());
 			sorter.changed(gtk::SorterChange::Different);
-			if let Some(action) = window
+			if let Some(action) = actions
 				.lookup_action("sort-descending")
 				.and_downcast::<gio::SimpleAction>()
 			{
@@ -259,10 +346,17 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		}
 	));
 	let sorted = gtk::SortListModel::new(Some(filtered.clone()), Some(sorter));
-	sorted.set_incremental(true);
 	let selection = gtk::MultiSelection::new(Some(sorted.clone()));
-	let (grid, grid_map) = views::grid(&selection);
-	let (details, details_map) = views::details(&selection);
+	let zoom = gtk::Adjustment::new(
+		f64::from(preferences.icon_size),
+		32.0,
+		128.0,
+		16.0,
+		16.0,
+		0.0,
+	);
+	let (grid, grid_map) = views::grid(&selection, &zoom);
+	let (details, details_map) = views::details(&selection, &zoom);
 
 	let view = gtk::Stack::new();
 	view.add_named(&scroller(&grid), Some("grid"));
@@ -280,33 +374,10 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	overlay.add_overlay(&empty);
 	overlay.set_vexpand(true);
 
-	let header = adw::HeaderBar::new();
-	header.add_css_class("kairo-header");
-	let sidebar_toggle = toggle("sidebar-show-symbolic", "Show or hide sidebar");
-	header.pack_start(&sidebar_toggle);
-	let arrows = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-	arrows.add_css_class("linked");
-	arrows.append(&button("go-previous-symbolic", "Back", "back"));
-	arrows.append(&button("go-next-symbolic", "Forward", "forward"));
-	header.pack_start(&arrows);
-	header.pack_start(&button("go-up-symbolic", "Parent folder", "up"));
-
-	let menu = gtk::MenuButton::builder()
-		.icon_name("open-menu-symbolic")
-		.tooltip_text("File actions")
-		.menu_model(&actions::menu())
-		.build();
-	header.pack_end(&menu);
 	let toggle_view = button("view-list-symbolic", "Switch to details", "view");
-	header.pack_end(&toggle_view);
-	let search_toggle = toggle("system-search-symbolic", "Find in this folder (Ctrl+F)");
-	search_bar
-		.bind_property("search-mode-enabled", &search_toggle, "active")
-		.bidirectional()
-		.sync_create()
-		.build();
-	header.pack_end(&search_toggle);
-	header.pack_end(&button("folder-new-symbolic", "New Folder", "new-folder"));
+	toggle_view.set_valign(gtk::Align::Center);
+	toggle_view.add_css_class("flat");
+
 	let admin_button = button(
 		"dialog-password-symbolic",
 		"Administrator mode active · Click to lock",
@@ -314,7 +385,6 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	);
 	admin_button.add_css_class("warning");
 	admin_button.set_visible(false);
-	header.pack_end(&admin_button);
 
 	let breadcrumbs = gtk::Box::new(gtk::Orientation::Horizontal, 2);
 	let crumb_scroll = scroller(&breadcrumbs);
@@ -327,29 +397,61 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	let path = gtk::Box::new(gtk::Orientation::Horizontal, 2);
 	path.add_css_class("kairo-path");
 	path.set_hexpand(true);
-	let open_location = button("folder-open-symbolic", "Open Location (Ctrl+L)", "location");
+	let open_location = button("folder-open-symbolic", "Edit path (Ctrl+L)", "location");
 	open_location.add_css_class("flat");
 	path.append(&open_location);
 	path.append(&crumb_scroll);
+
+	let address = gtk::Entry::builder()
+		.placeholder_text("Enter a file or folder path")
+		.primary_icon_name("folder-open-symbolic")
+		.width_chars(1)
+		.hexpand(true)
+		.build();
+	address.add_css_class("kairo-address");
+	address.update_property(&[gtk::accessible::Property::Label("File or folder path")]);
+	let path_mode = gtk::Stack::new();
+	path_mode.set_hexpand(true);
+	path_mode.add_named(&path, Some("breadcrumbs"));
+	path_mode.add_named(&address, Some("address"));
 
 	let sort_controls = gtk::Box::new(gtk::Orientation::Horizontal, 0);
 	sort_controls.add_css_class("linked");
 	sort_controls.append(&sort);
 	sort_controls.append(&descending);
+	sort_controls.set_valign(gtk::Align::Center);
+	sort_controls.add_css_class("kairo-sort");
 
 	let location = bar();
 	location.add_css_class("kairo-location");
-	location.append(&path);
+	let navigation = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+	for (icon, label, action) in [
+		("go-previous-symbolic", "Back", "back"),
+		("go-next-symbolic", "Forward", "forward"),
+		("go-up-symbolic", "Parent folder", "up"),
+	] {
+		let control = button(icon, label, action);
+		control.add_css_class("flat");
+		navigation.append(&control);
+	}
+	location.append(&navigation);
+	location.append(&path_mode);
 	location.append(&sort_controls);
+	let compact_sort = panes::sort_menu();
+	location.append(&compact_sort);
+	location.append(&toggle_view);
+	location.append(&admin_button);
 
 	let spinner = gtk::Spinner::new();
 	let status = gtk::Label::new(Some("Opening folder…"));
 	status.add_css_class("dim-label");
 	status.set_hexpand(true);
+	status.set_ellipsize(gtk::pango::EllipsizeMode::End);
 	status.set_xalign(0.0);
 	let progress = gtk::ProgressBar::new();
 	progress.set_width_request(140);
 	progress.set_show_text(true);
+	progress.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
 	progress.set_visible(false);
 	let cancel = button("process-stop-symbolic", "Cancel operation", "cancel");
 	progress
@@ -362,33 +464,35 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 	footer.append(&status);
 	footer.append(&progress);
 	footer.append(&cancel);
-
-	let split = adw::OverlaySplitView::builder()
-		.min_sidebar_width(218.0)
-		.max_sidebar_width(254.0)
-		.sidebar_width_fraction(0.21)
+	let empty_trash_button = gtk::Button::builder()
+		.label("Empty Trash")
+		.action_name("win.empty-trash")
+		.valign(gtk::Align::Center)
+		.visible(false)
 		.build();
-	split
-		.bind_property("show-sidebar", &sidebar_toggle, "active")
-		.bidirectional()
-		.sync_create()
-		.build();
-	let compact = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
-		adw::BreakpointConditionLengthType::MaxWidth,
-		760.0,
-		adw::LengthUnit::Sp,
-	));
-	compact.add_setters(&[(&split, "collapsed", true), (&split, "show-sidebar", false)]);
-	window.add_breakpoint(compact);
+	empty_trash_button.add_css_class("kairo-empty-trash");
+	footer.append(&empty_trash_button);
 
 	let browser = Rc::new(Browser {
+		shared: shared.clone(),
+		peer: RefCell::default(),
+		actions,
+		sort_controls,
+		compact_sort,
 		app: app.downgrade(),
 		window: window.downgrade(),
+		running: Default::default(),
+		failed: Default::default(),
+		queue: Default::default(),
+		watch: Default::default(),
+		tabs: tabs::Tabs::new(),
 		history: RefCell::default(),
 		loading: RefCell::default(),
+		refresh_pending: Cell::default(),
 		visit: Cell::new(0),
 		open_selection: RefCell::default(),
 		entries,
+		sorted: sorted.clone(),
 		selection,
 		breadcrumbs,
 		view,
@@ -405,54 +509,58 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		sort,
 		descending,
 		toggle_view,
-		search: search_bar.clone(),
-		split,
-		places: gtk::Box::new(gtk::Orientation::Vertical, 2),
-		devices: gtk::Box::new(gtk::Orientation::Vertical, 2),
-		sidebar_targets: RefCell::default(),
-		volume_watch: RefCell::default(),
-		bookmarks: gtk::Box::new(gtk::Orientation::Vertical, 2),
-		saved: RefCell::default(),
-		saving: Cell::new(false),
+		address,
+		path_mode,
+		search,
+		search_results: search::SearchResults::new(),
+		pages: gtk::Stack::new(),
+		zoom,
+		preferences: Cell::new(preferences),
 		status,
 		empty,
 		spinner,
 		toasts: adw::ToastOverlay::new(),
 		progress,
 		operation: RefCell::default(),
-		undo: RefCell::default(),
 		external_file_clipboard: Cell::default(),
 		clipboard_read: RefCell::default(),
 		admin: RefCell::default(),
 		admin_temp_dirs: RefCell::default(),
 		admin_button,
+		empty_trash_button,
 		#[cfg(feature = "hatchzip")]
-		prefer_hatchzip: Cell::new(false),
+		prefer_hatchzip: Cell::new(preferences.large),
 	});
 
 	let files = adw::ToolbarView::new();
+	queue::register(&browser);
+	files.add_top_bar(&browser.tabs.bar);
 	files.add_top_bar(&location);
-	files.add_top_bar(&search_bar);
-	files.set_top_bar_style(adw::ToolbarStyle::Raised);
-	files.set_bottom_bar_style(adw::ToolbarStyle::Raised);
-	files.set_content(Some(&browser.overlay));
+	files.add_css_class("kairo-pane");
+	browser.pages.add_named(&browser.overlay, Some("browse"));
+	browser
+		.pages
+		.add_named(&browser.search_results.page, Some("search"));
+	files.set_content(Some(&browser.pages));
 	files.add_bottom_bar(&footer);
 	browser.toasts.set_child(Some(&files));
 
-	browser.split.set_sidebar(Some(&browser.sidebar()));
-	browser.split.set_content(Some(&browser.toasts));
-
-	let content = adw::ToolbarView::new();
-	content.add_top_bar(&header);
-	content.set_top_bar_style(adw::ToolbarStyle::Raised);
-	content.set_content(Some(&browser.split));
-	window.set_content(Some(&content));
-
-	browser.install_actions(app, &window, show_hidden, &filter);
+	shared.searches.add_child(&browser.search);
+	browser.install_actions(show_hidden, &filter);
+	browser
+		.toasts
+		.insert_action_group("win", Some(&browser.actions));
+	browser.set_view_mode(preferences.view);
+	browser.install_search();
+	browser.install_address(&path);
+	browser.zoom.connect_value_changed(clone!(
+		#[weak]
+		browser,
+		move |_| browser.update()
+	));
 	browser.install_context_menu(&grid, grid_map.clone(), &details, details_map.clone());
 	browser.install_file_drag_drop(&grid, grid_map);
 	browser.install_file_drag_drop(&details, details_map);
-	browser.watch_devices();
 	if let Some(display) = gtk::gdk::Display::default() {
 		display.clipboard().connect_changed(clone!(
 			#[weak]
@@ -494,31 +602,8 @@ fn build(app: &adw::Application) -> (adw::ApplicationWindow, Rc<Browser>) {
 		browser,
 		move |_| browser.update()
 	));
-	window.connect_close_request(clone!(
-		#[strong]
-		browser,
-		move |_| {
-			if browser.operation.borrow().is_some() || browser.saving.get() {
-				browser.toast("Wait for the current operation or cancel it before closing.");
-				return glib::Propagation::Stop;
-			}
-			if let Some(load) = browser.loading.take() {
-				load.abort();
-			}
-			if let Some(read) = browser.clipboard_read.take() {
-				read.abort();
-			}
-			browser.context_menu.popdown();
-			if browser.context_menu.parent().is_some() {
-				browser.context_menu.unparent();
-			}
-			browser.volume_watch.take();
-			browser.cleanup_admin();
-			glib::Propagation::Proceed
-		}
-	));
-
-	(window, browser)
+	browser.install_pane_focus();
+	browser
 }
 
 impl Browser {
@@ -578,29 +663,48 @@ impl Browser {
 		self: &Rc<Self>,
 		folder: gio::File,
 		index: Option<usize>,
-		entries: Vec<gio::FileInfo>,
+		entries: Vec<glib::BoxedAnyObject>,
 	) {
+		self.watch_folder(&folder);
 		self.history.borrow_mut().commit(folder, index);
+		self.rebuild_tabs();
 		self.rebuild_breadcrumbs();
 		self.sync_sidebar();
-		if self.split.is_collapsed() {
-			self.split.set_show_sidebar(false);
+		if self.is_active_pane() && self.shared.split.is_collapsed() {
+			self.shared.split.set_show_sidebar(false);
 		}
 		self.selection.unselect_all();
-		let entries: Vec<_> = entries.into_iter().map(views::Entry::wrap).collect();
+		// Finish small sorts before GTK anchors the viewport to an unsorted item.
+		// Keep large folders responsive by sorting those in batches.
+		self.sorted.set_incremental(entries.len() > 256);
 		self.entries.splice(0, self.entries.n_items(), &entries);
 	}
 
 	fn navigate(self: &Rc<Self>, folder: gio::File, index: Option<usize>) {
+		self.clear_search();
+		self.path_mode.set_visible_child_name("breadcrumbs");
 		self.load_location(folder, index, false);
 	}
 
 	fn open_location_file(self: &Rc<Self>, file: gio::File) {
-		self.search.set_search_mode(false);
+		self.clear_search();
+		self.path_mode.set_visible_child_name("breadcrumbs");
 		self.load_location(file, None, true);
 	}
 
+	// A move or undo can finish while the other pane is still enumerating.
+	// Re-read that pending location without replacing it with the old folder.
+	fn refresh_after_change(self: &Rc<Self>) {
+		if self.loading.borrow().is_some() {
+			self.refresh_pending.set(true);
+		} else if !self.search_results.active() {
+			self.refresh();
+		}
+	}
+
 	fn load_location(self: &Rc<Self>, location: gio::File, index: Option<usize>, select_file: bool) {
+		self.watch.cancel_batch();
+		self.refresh_pending.set(false);
 		let visit = self.visit.get().wrapping_add(1);
 		self.visit.set(visit);
 		self.open_selection.take();
@@ -628,21 +732,48 @@ impl Browser {
 					selected = location.basename();
 					folder = parent;
 					if info.is_hidden()
-						&& let Some(window) = browser.window.upgrade()
-						&& let Some(action) = window.lookup_action("hidden")
+						&& let Some(action) = browser.actions.lookup_action("hidden")
 					{
 						action.change_state(&true.to_variant());
 					}
 				}
-				let result = kairo_fs::list(&folder).await;
+				let mut streamed = false;
+				let result = if let Some(files) = browser.collection(&folder) {
+					Ok(sidebar::collection_entries(files).await)
+				} else {
+					kairo_fs::list_batches(&folder, |batch| {
+						let entries = batch
+							.into_iter()
+							.map(|info| views::Entry::in_folder(info, &folder))
+							.collect::<Vec<_>>();
+						if !streamed {
+							browser.commit_listing(folder.clone(), index, entries);
+							streamed = true;
+						} else {
+							browser.sorted.set_incremental(true);
+							browser
+								.entries
+								.splice(browser.entries.n_items(), 0, &entries);
+						}
+					})
+					.await
+					.map(|_| Vec::new())
+				};
 				browser.loading.take();
+				if browser.refresh_pending.get() {
+					browser.load_location(location, index, select_file);
+					return;
+				}
 				let show_listing = |entries| {
-					browser.commit_listing(folder.clone(), index, entries);
+					if !streamed {
+						browser.commit_listing(folder.clone(), index, entries);
+					}
 					browser.open_selection.replace(selected.clone());
 					browser.select_opened_file();
 				};
 				match result {
 					Ok(entries) => show_listing(entries),
+					Err(error) if streamed => browser.toast(&format!("Folder partially loaded · {error}")),
 					Err(error) if sudo::is_permission_denied(&error) && folder.path().is_some() => {
 						browser.update();
 						let path = folder.path().unwrap();
@@ -660,7 +791,7 @@ impl Browser {
 								return;
 							}
 							match result {
-								Ok(entries) => show_listing(entries),
+								Ok(entries) => show_listing(entries.into_iter().map(views::Entry::wrap).collect()),
 								Err(error) => {
 									browser.toast(&format!("Could not open {} · {error}", folder.parse_name()))
 								}
@@ -701,8 +832,12 @@ impl Browser {
 			.selection
 			.item(position)
 			.and_downcast::<glib::BoxedAnyObject>()?;
-		let info = entry.borrow::<views::Entry>().info.clone();
-		Some((folder.child(info.name()), info))
+		let entry = entry.borrow::<views::Entry>();
+		let file = entry
+			.location
+			.clone()
+			.unwrap_or_else(|| folder.child(entry.info.name()));
+		Some((file, entry.info.clone()))
 	}
 
 	fn current(&self) -> Option<gio::File> {
@@ -710,37 +845,21 @@ impl Browser {
 	}
 
 	pub(super) fn selected_entries(&self) -> Vec<(gio::File, gio::FileInfo)> {
-		let Some(folder) = self.current() else {
+		if self.search_results.active() {
 			return Vec::new();
-		};
+		}
 		let selected = self.selection.selection();
 		gtk::BitsetIter::init_first(&selected)
 			.into_iter()
 			.flat_map(|(iter, first)| std::iter::once(first).chain(iter))
-			.filter_map(|index| {
-				self
-					.selection
-					.item(index)
-					.and_downcast::<glib::BoxedAnyObject>()
-			})
-			.map(|entry| {
-				let info = entry.borrow::<views::Entry>().info.clone();
-				(folder.child(info.name()), info)
-			})
+			.filter_map(|index| self.entry_at(index))
 			.collect()
 	}
 
 	fn activate(self: &Rc<Self>, position: u32) {
-		let Some(folder) = self.current() else { return };
-		let Some(entry) = self
-			.selection
-			.item(position)
-			.and_downcast::<glib::BoxedAnyObject>()
-		else {
-			return;
-		};
-		let info = &entry.borrow::<views::Entry>().info;
-		self.open_entry(folder.child(info.name()), info.clone());
+		if let Some((file, info)) = self.entry_at(position) {
+			self.open_entry(file, info);
+		}
 	}
 
 	fn open_entry(self: &Rc<Self>, file: gio::File, info: gio::FileInfo) {
@@ -839,6 +958,8 @@ impl Browser {
 					gio::AppInfo::launch_default_for_uri_future(&file.uri(), context.as_ref()).await
 				{
 					browser.toast(&format!("Could not open {} · {error}", info.display_name()));
+				} else {
+					gtk::RecentManager::default().add_item(&file.uri());
 				}
 			}
 		));
@@ -848,8 +969,13 @@ impl Browser {
 		clear(&self.breadcrumbs);
 		let mut current = self.current();
 		let mut crumbs = Vec::new();
+		let home = gio::File::for_path(glib::home_dir());
 		while let Some(folder) = current {
-			current = folder.parent();
+			current = if folder.equal(&home) || sidebar::collection_name(&folder).is_some() {
+				None
+			} else {
+				folder.parent()
+			};
 			crumbs.push(folder);
 		}
 
@@ -880,9 +1006,13 @@ impl Browser {
 			let crumb = gtk::Button::builder()
 				.label(folder_name(&folder))
 				.tooltip_text(folder.parse_name())
-				.action_name("win.visit")
-				.action_target(&folder.uri().to_variant())
 				.build();
+			if index == 0 {
+				crumb.set_action_name(Some("win.location"));
+			} else {
+				crumb.set_action_name(Some("win.visit"));
+				crumb.set_action_target_value(Some(&folder.uri().to_variant()));
+			}
 			let label = crumb.child().and_downcast::<gtk::Label>().unwrap();
 			label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 			label.set_max_width_chars(16);
@@ -901,17 +1031,35 @@ impl Browser {
 	}
 
 	fn update(&self) {
+		let searching = self.search_results.active();
 		let count = self.selection.n_items();
-		let selected = self.selection.selection().size();
+		let selected = if searching {
+			0
+		} else {
+			self.selection.selection().size()
+		};
 		let loading = self.loading.borrow().is_some();
 		let busy = self.operation.borrow().is_some();
 		let folder = self.current();
-		let local = folder.as_ref().is_some_and(gio::File::is_native);
-		let can_edit = local && !loading && !busy;
-		let can_copy = !loading && !busy && folder.as_ref().is_some_and(drag_drop::supports_drop);
-		self.spinner.set_spinning(loading);
-		self.spinner.set_visible(loading);
-		self.status.set_label(&if loading {
+		let local = !searching && folder.as_ref().is_some_and(gio::File::is_native);
+		let trash = !searching
+			&& folder
+				.as_ref()
+				.is_some_and(|folder| folder.uri() == "trash:///");
+		self.empty_trash_button.set_visible(trash);
+		self.enable(
+			"empty-trash",
+			trash && !loading && !busy && self.entries.n_items() > 0,
+		);
+		let can_queue = local && !loading;
+		let can_edit = can_queue && !busy && self.queue.borrow().is_empty();
+		let can_copy = !searching && !loading && folder.as_ref().is_some_and(drag_drop::supports_drop);
+		let spinning = loading || self.search_results.running.get();
+		self.spinner.set_spinning(spinning);
+		self.spinner.set_visible(spinning);
+		self.status.set_label(&if searching {
+			self.search_results.status()
+		} else if loading {
 			"Opening folder…".into()
 		} else if folder.is_none() {
 			"Choose a folder to begin".into()
@@ -920,10 +1068,16 @@ impl Browser {
 		} else {
 			format!("{count} {}", if count == 1 { "item" } else { "items" })
 		});
-		let (title, icon) = if folder.is_none() {
+		let (title, icon) = if trash && self.entries.n_items() == 0 {
+			("Trash is empty", "user-trash-symbolic")
+		} else if folder.is_none() {
 			("Choose a folder", "folder-open-symbolic")
 		} else if self.entries.n_items() == 0 {
-			("This folder is empty", "folder-symbolic")
+			match folder.as_ref().and_then(sidebar::collection_name) {
+				Some("Starred") => ("No starred folders", "starred-symbolic"),
+				Some("Recent") => ("No recent files", "document-open-recent-symbolic"),
+				_ => ("This folder is empty", "folder-symbolic"),
+			}
 		} else {
 			("No matching files", "system-search-symbolic")
 		};
@@ -946,14 +1100,30 @@ impl Browser {
 
 		self.enable("back", self.history.borrow().neighbor(-1).is_some());
 		self.enable("forward", self.history.borrow().neighbor(1).is_some());
-		self.enable("up", folder.as_ref().and_then(gio::File::parent).is_some());
+		self.enable(
+			"up",
+			folder
+				.as_ref()
+				.is_some_and(|file| sidebar::collection_name(file).is_none() && file.parent().is_some()),
+		);
 		self.enable("refresh", folder.is_some());
 		self.enable("new-folder", can_edit);
 		self.enable("new-file", can_edit);
 		self.enable("rename", can_edit && selected == 1);
-		self.enable("undo", !busy && !self.undo.borrow().is_empty());
-		self.enable("copy-to", can_edit && selected > 0);
-		self.enable("move-to", can_edit && selected > 0);
+		self.enable(
+			"undo",
+			!searching
+				&& !busy
+				&& !self.shared.undo.borrow().is_empty()
+				&& !self
+					.peer
+					.borrow()
+					.upgrade()
+					.is_some_and(|peer| peer.operation.borrow().is_some()),
+		);
+		self.enable("copy-to", local && !loading && selected > 0);
+		self.enable("move-to", can_queue && selected > 0);
+		self.enable("restore-trash", trash && selected > 0 && !busy && !loading);
 		self.enable("trash", can_edit && selected > 0);
 		self.enable("delete-permanently", can_edit && selected > 0);
 		self.enable("open", !loading && selected > 0);
@@ -967,19 +1137,19 @@ impl Browser {
 			local && !loading && selected == 1 && !single_dir,
 		);
 		self.enable("open-terminal", local && !loading);
-		self.enable("cut", can_edit && selected > 0);
+		self.enable("cut", can_queue && selected > 0);
 		self.enable("copy", can_copy && selected > 0);
 		self.enable("paste", can_copy && has_clipboard);
 		self.enable("paste-into", can_copy && single_dir && has_clipboard);
-		self.enable("duplicate", can_edit && selected > 0);
+		self.enable("duplicate", can_queue && selected > 0);
 		self.enable("copy-path", local && !loading);
-		self.enable("select-all", !loading && count > 0);
-		self.enable("extract-here", can_edit && all_archives);
+		self.enable("select-all", !searching && !loading && count > 0);
+		self.enable("extract-here", can_queue && all_archives);
 		self.enable(
 			"extract-subfolder",
-			can_edit && selected == 1 && all_archives,
+			can_queue && selected == 1 && all_archives,
 		);
-		self.enable("extract-to", can_edit && all_archives);
+		self.enable("extract-to", can_queue && all_archives);
 		#[cfg(feature = "hatchzip")]
 		{
 			let single_hatchzip = can_edit
@@ -993,29 +1163,43 @@ impl Browser {
 					.and_then(gio::File::path)
 					.zip(selected_entries.first())
 					.is_some_and(|(dir, (_, info))| kairo_fs::hatchzip_has_journal(&dir.join(info.name())));
+			self.enable("verify-archive", single_hatchzip && !has_journal);
 			self.enable("hatchzip-extract", single_hatchzip);
 			self.enable("hatchzip-restore", has_journal);
 		}
-		self.enable("compress", can_edit && selected > 0);
-		self.enable("compress-prompt", can_edit && selected > 0);
+		self.enable("compress", can_queue && selected > 0);
+		self.enable("compress-prompt", can_queue && selected > 0);
 		self.enable("share", can_edit && selected > 0);
 		self.enable(
 			"pin-bookmark",
-			local && !loading && !self.saving.get() && self.saved.borrow().is_some(),
+			local && !loading && !self.shared.saving.get() && self.shared.saved.borrow().is_some(),
 		);
 		self.enable(
 			"bookmark",
-			local && !loading && !self.saving.get() && self.saved.borrow().is_some(),
+			local && !loading && !self.shared.saving.get() && self.shared.saved.borrow().is_some(),
 		);
-		self.enable("properties", !loading && folder.is_some());
+		self.enable("properties", !searching && !loading && folder.is_some());
+		self.enable("context-menu", !searching);
+		self.enable(
+			"zoom-in",
+			!searching && self.zoom.value() < self.zoom.upper(),
+		);
+		self.enable(
+			"zoom-out",
+			!searching && self.zoom.value() > self.zoom.lower(),
+		);
+		self.enable("zoom-reset", !searching);
+		self.toggle_view.set_sensitive(!searching);
+		self.sort.set_sensitive(!searching);
+		self.descending.set_sensitive(!searching);
+		self.compact_sort.set_sensitive(!searching);
 		self.enable("cancel", busy);
 	}
 
 	fn enable(&self, name: &str, enabled: bool) {
 		if let Some(action) = self
-			.window
-			.upgrade()
-			.and_then(|window| window.lookup_action(name))
+			.actions
+			.lookup_action(name)
 			.and_downcast::<gio::SimpleAction>()
 		{
 			action.set_enabled(enabled);
@@ -1056,7 +1240,9 @@ fn toggle(icon: &str, label: &str) -> gtk::ToggleButton {
 }
 
 fn folder_name(folder: &gio::File) -> glib::GString {
-	if folder.uri() == "trash:///" {
+	if let Some(name) = sidebar::collection_name(folder) {
+		name.into()
+	} else if folder.uri() == "trash:///" {
 		"Trash".into()
 	} else if folder.equal(&gio::File::for_path(glib::home_dir())) {
 		"Home".into()
@@ -1080,6 +1266,311 @@ mod tests {
 	use super::*;
 
 	#[test]
+	#[ignore = "requires a Wayland compositor and isolated XDG directories; run tests/wayland.sh"]
+	fn split_view_on_wayland() {
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("use tests/wayland.sh"));
+		let left = root.join("split-left");
+		let right = root.join("split-right");
+		fs::create_dir(&left).unwrap();
+		fs::create_dir(&right).unwrap();
+		fs::write(left.join("report.txt"), b"split test").unwrap();
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.SplitTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+		glib::MainContext::default().block_on(async {
+			let (window, first) = build(&app);
+			let toggle =
+				|| gtk::prelude::WidgetExt::activate_action(&window, "win.split-view", None).unwrap();
+			window.present();
+			first.navigate(gio::File::for_path(&left), None);
+			wait_until("first pane", || {
+				first.grid.is_mapped() && first.selection.n_items() == 1
+			})
+			.await;
+			toggle();
+			let second = first.peer.borrow().upgrade().unwrap();
+			first
+				.actions
+				.change_action_state("hidden", &true.to_variant());
+			assert_eq!(
+				second.actions.action_state("hidden"),
+				Some(true.to_variant())
+			);
+			first
+				.actions
+				.change_action_state("hidden", &false.to_variant());
+			#[cfg(feature = "hatchzip")]
+			{
+				first
+					.actions
+					.change_action_state("hatchzip-large", &true.to_variant());
+				assert!(second.prefer_hatchzip.get() && settings::Preferences::load().large);
+				second
+					.actions
+					.change_action_state("hatchzip-large", &false.to_variant());
+				assert!(!first.prefer_hatchzip.get() && !settings::Preferences::load().large);
+			}
+			wait_until("new pane starts in same folder", || {
+				second.grid.is_mapped() && second.selection.n_items() == 1
+			})
+			.await;
+			first.selection.select_item(0, true);
+			first.new_tab(gio::File::for_path(&right));
+			wait_until("new tab", || {
+				first.loading.borrow().is_none() && first.current().unwrap().path().unwrap() == right
+			})
+			.await;
+			first.set_view_mode("details");
+			first.zoom.set_value(96.);
+			first.sort.set_selected(2);
+			first.descending.set_active(true);
+			first.reorder_tab(1, 0);
+			first.close_tab();
+			wait_until("previous tab", || {
+				first.loading.borrow().is_none() && first.selection.n_items() == 1
+			})
+			.await;
+			wait_until("selection restored", || first.selection.is_selected(0)).await;
+			assert_eq!(first.view.visible_child_name().as_deref(), Some("grid"));
+			first.reopen_tab();
+			assert_eq!(first.view.visible_child_name().as_deref(), Some("details"));
+			assert_eq!(first.zoom.value(), 96.);
+			assert_eq!(first.sort.selected(), 2);
+			assert!(first.descending.is_active());
+			first.close_tab();
+			wait_until("restored after reopen", || {
+				first.loading.borrow().is_none() && first.selection.n_items() == 1
+			})
+			.await;
+			assert!(second.toggle_view.grab_focus());
+			assert!(second.is_active_pane());
+			let dest = gio::File::for_path(&right);
+			gtk::prelude::WidgetExt::activate_action(
+				&window,
+				"win.visit",
+				Some(&dest.uri().to_variant()),
+			)
+			.unwrap();
+			gtk::prelude::WidgetExt::activate_action(&window, "win.view", None).unwrap();
+			wait_until("second pane navigated independently", || {
+				second.details.is_mapped() && second.current().is_some_and(|f| f.equal(&dest))
+			})
+			.await;
+			assert!(first.grid.is_mapped());
+			assert_eq!(first.current().unwrap().path().unwrap(), left);
+			assert!(second.accept_file_drop(
+				vec![gio::File::for_path(left.join("report.txt"))],
+				dest.clone(),
+				true,
+				Some(Rc::downgrade(&first))
+			));
+			wait_until("move refreshes both panes", || {
+				first.selection.n_items() == 0 && second.selection.n_items() == 1
+			})
+			.await;
+			assert!(!left.join("report.txt").exists());
+			assert_eq!(fs::read(right.join("report.txt")).unwrap(), b"split test");
+			assert!(first.accept_file_drop(
+				vec![dest.child("report.txt")],
+				first.current().unwrap(),
+				false,
+				Some(Rc::downgrade(&second))
+			));
+			wait_until("reverse copy", || first.selection.n_items() == 1).await;
+			assert!(right.join("report.txt").is_file());
+			assert_eq!(fs::read(left.join("report.txt")).unwrap(), b"split test");
+			assert!(second.toggle_view.grab_focus());
+			toggle();
+			wait_until("only the active pane remains", || {
+				!first.grid.is_mapped() && second.details.is_mapped()
+			})
+			.await;
+			assert_eq!(second.current().unwrap().path().unwrap(), right);
+			toggle();
+			wait_until("split restored", || {
+				first.grid.is_mapped() && second.details.is_mapped()
+			})
+			.await;
+			assert!(window.lookup_action("undo").unwrap().is_enabled());
+			gtk::prelude::WidgetExt::activate_action(&window, "win.undo", None).unwrap();
+			wait_until("undo updates the opposite pane", || {
+				first.selection.n_items() == 0
+			})
+			.await;
+			assert!(right.join("report.txt").is_file());
+			assert!(!left.join("report.txt").exists());
+			let copy = |name: &str| {
+				let folder = root.join(name);
+				fs::create_dir(&folder).unwrap();
+				first.submit(
+					kairo_fs::Job::Transfer {
+						sources: vec![right.join("report.txt")],
+						folder,
+						moving: false,
+					},
+					1,
+					"Copying",
+				);
+			};
+			copy("one");
+			copy("two");
+			copy("cancelled");
+			assert_eq!(first.queue.borrow().len(), 2);
+			first.show_queue();
+			let dialog = window.visible_dialog().unwrap();
+			let mut buttons = Vec::new();
+			fn collect(widget: &gtk::Widget, buttons: &mut Vec<gtk::Button>) {
+				if let Some(b) = widget.downcast_ref::<gtk::Button>()
+					&& b.label().as_deref() == Some("Cancel")
+				{
+					buttons.push(b.clone());
+				}
+				let mut child = widget.first_child();
+				while let Some(w) = child {
+					collect(&w, buttons);
+					child = w.next_sibling();
+				}
+			}
+			collect(dialog.upcast_ref(), &mut buttons);
+			buttons.last().unwrap().emit_clicked();
+			assert_eq!(first.queue.borrow().len(), 1);
+			wait_until("queued copy", || {
+				first.operation.borrow().is_none() && root.join("two/report.txt").is_file()
+			})
+			.await;
+			assert!(root.join("one/report.txt").is_file() && !root.join("cancelled/report.txt").exists());
+			wait_until("queue dialog closed", || window.visible_dialog().is_none()).await;
+			let record = queue::folder().join("4294967295-recovered.copy");
+			queue::save(
+				&record,
+				&kairo_fs::Job::Transfer {
+					sources: vec![right.join("report.txt")],
+					folder: root.join("cancelled"),
+					moving: false,
+				},
+			)
+			.unwrap();
+			first.show_queue();
+			let dialog = window.visible_dialog().unwrap();
+			let resume = find_button_by_label(dialog.upcast_ref(), "Resume copy").unwrap();
+			assert!(!root.join("cancelled/report.txt").exists());
+			resume.emit_clicked();
+			wait_until("explicit recovery of pending copy", || {
+				first.operation.borrow().is_none() && root.join("cancelled/report.txt").is_file()
+			})
+			.await;
+			assert!(!record.exists());
+			window.close();
+		});
+	}
+
+	#[test]
+	#[ignore = "requires isolated XDG directories and GVfs; set KAIRO_TEST_GVFS=1 in tests/wayland.sh"]
+	fn empty_trash_on_wayland() {
+		use std::os::unix::ffi::OsStrExt;
+
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("use tests/wayland.sh"));
+		assert_eq!(glib::user_data_dir(), root.join("data"));
+
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.TrashTest")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+		glib::MainContext::default().block_on(async {
+			let trash = gio::File::for_uri("trash:///");
+			assert!(
+				kairo_fs::list(&trash).await.unwrap().is_empty(),
+				"test requires empty isolated Trash"
+			);
+			let file = root.join("trash-test.txt");
+			let directory = root.join("trash-test-folder");
+			fs::write(&file, b"test").unwrap();
+			fs::create_dir(&directory).unwrap();
+			fs::write(directory.join("nested.txt"), b"nested test").unwrap();
+			for path in [&file, &directory] {
+				gio::File::for_path(path)
+					.trash_future(glib::Priority::DEFAULT)
+					.await
+					.unwrap();
+			}
+			let (window, browser) = build(&app);
+			assert!(!browser.empty_trash_button.is_visible());
+			window.present();
+			browser.shared.split.set_show_sidebar(true);
+			browser.navigate(trash.clone(), None);
+			wait_until("Trash shows both fixtures", || {
+				browser.empty_trash_button.is_sensitive() && browser.selection.n_items() == 2
+			})
+			.await;
+			assert!(browser.empty_trash_button.is_visible());
+			assert_eq!(browser.empty_trash_button.parent(), browser.status.parent());
+			assert!(!browser.empty_trash_button.has_css_class("flat"));
+
+			let contents = kairo_fs::list(&trash).await.unwrap();
+			assert_eq!(contents.len(), 2);
+			for path in [&file, &directory] {
+				assert!(contents.iter().any(|info| {
+					info
+						.attribute_byte_string("trash::orig-path")
+						.is_some_and(|original| original.as_bytes() == path.as_os_str().as_bytes())
+				}));
+			}
+
+			browser.selection.select_all();
+			browser.actions.activate_action("restore-trash", None);
+			wait_until("restore from trash", || {
+				file.is_file()
+					&& directory.is_dir()
+					&& browser.operation.borrow().is_none()
+					&& browser.loading.borrow().is_none()
+			})
+			.await;
+			for path in [&file, &directory] {
+				gio::File::for_path(path)
+					.trash_future(glib::Priority::DEFAULT)
+					.await
+					.unwrap();
+			}
+			browser.refresh();
+			wait_until("trash repopulated", || {
+				browser.loading.borrow().is_none() && browser.selection.n_items() == 2
+			})
+			.await;
+			for response in ["Cancel", "Empty Trash"] {
+				browser.empty_trash_button.emit_clicked();
+				wait_until("Empty Trash confirmation appears", || {
+					window.visible_dialog().is_some()
+				})
+				.await;
+				let dialog = window
+					.visible_dialog()
+					.and_downcast::<adw::AlertDialog>()
+					.unwrap();
+				assert_eq!(dialog.default_response().as_deref(), Some("cancel"));
+				find_button_by_label(dialog.upcast_ref(), response)
+					.unwrap()
+					.emit_clicked();
+				wait_until("confirmation closes", || window.visible_dialog().is_none()).await;
+				if response == "Cancel" {
+					assert_eq!(kairo_fs::list(&trash).await.unwrap().len(), 2);
+				}
+			}
+			wait_until("Trash emptied", || {
+				browser.operation.borrow().is_none() && browser.entries.n_items() == 0
+			})
+			.await;
+			assert!(kairo_fs::list(&trash).await.unwrap().is_empty());
+			assert!(!browser.empty_trash_button.is_sensitive());
+			window.close();
+		});
+	}
+
+	#[test]
 	#[ignore = "requires an isolated Wayland and GVfs session; set KAIRO_TEST_GVFS=1 in tests/wayland.sh"]
 	fn devices_on_wayland() {
 		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").expect("use tests/wayland.sh"));
@@ -1100,20 +1591,23 @@ mod tests {
 			window.present();
 			if let Ok(name) = std::env::var("KAIRO_TEST_DEVICE_NAME") {
 				wait_until("attached USB volume appears", || {
-					find_label_matching(browser.devices.upcast_ref(), &name).is_some()
+					find_label_matching(browser.shared.devices.upcast_ref(), &name).is_some()
 				})
 				.await;
 			}
 			let device = gio::File::for_uri("localtest:///");
 			let shown = || {
-				std::iter::successors(browser.devices.first_child(), gtk::Widget::next_sibling)
-					.filter_map(|row| row.first_child().and_downcast::<gtk::Button>())
-					.any(|button| {
-						button
-							.action_target_value()
-							.and_then(|value| value.get::<String>())
-							.is_some_and(|uri| gio::File::for_uri(&uri).equal(&device))
-					})
+				std::iter::successors(
+					browser.shared.devices.first_child(),
+					gtk::Widget::next_sibling,
+				)
+				.filter_map(|row| row.first_child().and_downcast::<gtk::Button>())
+				.any(|button| {
+					button
+						.action_target_value()
+						.and_then(|value| value.get::<String>())
+						.is_some_and(|uri| gio::File::for_uri(&uri).equal(&device))
+				})
 			};
 			assert!(!shown());
 
@@ -1339,15 +1833,17 @@ mod tests {
 			browser.navigate(gio::File::for_path(&source), None);
 			browser.load_bookmarks();
 			wait_until("sidebar fixture loaded", || {
-				window.is_active() && browser.selection.n_items() == 1 && browser.saved.borrow().is_some()
+				window.is_active()
+					&& browser.selection.n_items() == 1
+					&& browser.shared.saved.borrow().is_some()
 			})
 			.await;
 			browser.change_bookmark(gio::File::for_path(&destination), true);
 			wait_until("bookmark added", || {
-				!browser.saving.get() && browser.bookmarks.first_child().is_some()
+				!browser.shared.saving.get() && browser.shared.bookmarks.first_child().is_some()
 			})
 			.await;
-			browser.split.set_show_sidebar(true);
+			browser.shared.split.set_show_sidebar(true);
 			glib::timeout_future(Duration::from_millis(400)).await;
 
 			let grid = &browser.grid;
@@ -1362,7 +1858,7 @@ mod tests {
 					})
 				})
 				.unwrap();
-			let row = browser.bookmarks.first_child().unwrap();
+			let row = browser.shared.bookmarks.first_child().unwrap();
 			let bounds = row.compute_bounds(&window).unwrap();
 			let x = (bounds.x() + bounds.width() - 8.0) as i32;
 			let y = (bounds.y() + bounds.height() / 2.0) as i32;
@@ -1390,73 +1886,100 @@ mod tests {
 			);
 			assert!(find_label_matching(window.upcast_ref(), "completed").is_none());
 
-			let candidate = source.join("bookmark-me");
-			fs::create_dir(&candidate).unwrap();
-			browser.refresh();
-			wait_until("folder available to bookmark", || {
-				(0..browser.entries.n_items()).any(|position| {
-					browser.entries.item(position).is_some_and(|item| {
-						item.downcast::<glib::BoxedAnyObject>().is_ok_and(|entry| {
-							entry.borrow::<views::Entry>().info.display_name() == "bookmark-me"
+			let drop_zone_shown = Rc::new(Cell::new(false));
+			browser.shared.bookmark_drop.connect_visible_notify(clone!(
+				#[strong]
+				drop_zone_shown,
+				move |zone| {
+					if zone.is_visible() {
+						drop_zone_shown.set(true);
+					}
+				}
+			));
+
+			let targets = [
+				(
+					"pin-on-starred",
+					find_label_matching(browser.shared.places.upcast_ref(), "Starred")
+						.unwrap()
+						.upcast(),
+				),
+				(
+					"pin-on-row",
+					browser.shared.bookmarks.first_child().unwrap(),
+				),
+				(
+					"pin-at-bottom",
+					browser.shared.bookmark_drop.parent().unwrap(),
+				),
+			];
+			for (name, target) in targets {
+				let candidate = source.join(name);
+				fs::create_dir(&candidate).unwrap();
+				browser.refresh();
+				wait_until("folder available to bookmark", || {
+					find_item_pos(&browser, name).is_some()
+				})
+				.await;
+				let position = find_item_pos(&browser, name).unwrap();
+				let folder_point = (16..grid.height())
+					.step_by(8)
+					.find_map(|y| {
+						(16..grid.width()).step_by(8).find_map(|x| {
+							(browser.grid_map.hit_test(grid, f64::from(x), f64::from(y))
+								== views::HitTarget::Item(position))
+							.then(|| grid.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)))
+							.flatten()
 						})
 					})
-				})
-			})
-			.await;
-			let position = (0..browser.entries.n_items())
-				.find(|position| {
-					browser.entries.item(*position).is_some_and(|item| {
-						item.downcast::<glib::BoxedAnyObject>().is_ok_and(|entry| {
-							entry.borrow::<views::Entry>().info.display_name() == "bookmark-me"
-						})
-					})
-				})
-				.unwrap();
-			let folder_point = (16..grid.height())
-				.step_by(8)
-				.find_map(|y| {
-					(16..grid.width()).step_by(8).find_map(|x| {
-						(browser.grid_map.hit_test(grid, f64::from(x), f64::from(y))
-							== views::HitTarget::Item(position))
-						.then(|| grid.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)))
-						.flatten()
-					})
-				})
-				.unwrap();
-			let header = browser
-				.bookmarks
-				.upcast_ref::<gtk::Widget>()
-				.prev_sibling()
-				.unwrap();
-			let bounds = header.compute_bounds(&window).unwrap();
-			let args = [
-				folder_point.x() as i32,
-				folder_point.y() as i32,
-				(bounds.x() + bounds.width() / 2.0) as i32,
-				(bounds.y() + bounds.height() / 2.0) as i32,
-				0,
-			]
-			.map(|value| value.to_string());
-			let drag_driver = driver.clone();
-			let result =
-				gio::spawn_blocking(move || std::process::Command::new(drag_driver).args(args).output())
-					.await
-					.unwrap()
 					.unwrap();
+				let target = if name == "pin-on-row" {
+					// Saving a bookmark rebuilds the rows.
+					browser.shared.bookmarks.first_child().unwrap()
+				} else {
+					target
+				};
+				let bounds = target.compute_bounds(&window).unwrap();
+				let y = if name == "pin-at-bottom" {
+					bounds.y() + bounds.height() - 30.0
+				} else {
+					bounds.y() + bounds.height() / 2.0
+				};
+				let args = [
+					folder_point.x() as i32,
+					folder_point.y() as i32,
+					(bounds.x() + bounds.width() / 2.0) as i32,
+					y as i32,
+					0,
+				]
+				.map(|value| value.to_string());
+				let drag_driver = driver.clone();
+				let result =
+					gio::spawn_blocking(move || std::process::Command::new(drag_driver).args(args).output())
+						.await
+						.unwrap()
+						.unwrap();
+				assert!(
+					result.status.success(),
+					"{}",
+					String::from_utf8_lossy(&result.stderr)
+				);
+
+				let original = gio::File::for_path(&candidate);
+				wait_until(name, || {
+					!browser.shared.saving.get() && browser.is_bookmarked(&original)
+				})
+				.await;
+				assert!(candidate.is_dir());
+				assert!(!destination.join(name).exists());
+				let saved = crate::bookmarks::load().await.unwrap();
+				assert!(saved.iter().any(|bookmark| bookmark.equal(&original)));
+				assert!(!browser.shared.bookmark_drop.is_visible());
+			}
 			assert!(
-				result.status.success(),
-				"{}",
-				String::from_utf8_lossy(&result.stderr)
+				drop_zone_shown.get(),
+				"the bottom bookmark drop target should appear during the drag"
 			);
-			wait_until("folder added from bookmark section drop", || {
-				!browser.saving.get()
-					&& browser.saved.borrow().as_ref().is_some_and(|saved| {
-						saved
-							.iter()
-							.any(|file| file.equal(&gio::File::for_path(&candidate)))
-					})
-			})
-			.await;
 			assert!(find_label_matching(window.upcast_ref(), "completed").is_none());
 
 			window.close();
@@ -1523,12 +2046,7 @@ mod tests {
 			.await;
 			assert!(original.exists());
 			assert_eq!(fs::read(&pasted).unwrap(), b"shortcut data");
-			browser.search.set_search_mode(true);
-			let entry = browser
-				.search
-				.child()
-				.and_downcast::<gtk::SearchEntry>()
-				.unwrap();
+			let entry = &browser.search;
 			assert!(entry.grab_focus());
 			entry.set_text("text field");
 			press("undo").await;
@@ -1536,7 +2054,7 @@ mod tests {
 				pasted.exists(),
 				"Ctrl+Z in a text field must leave files alone"
 			);
-			browser.search.set_search_mode(false);
+			browser.clear_search();
 			assert!(browser.toggle_view.grab_focus());
 
 			press("undo").await;
@@ -1625,6 +2143,34 @@ mod tests {
 			})
 			.await;
 			assert!(browser.current().unwrap().equal(&folder));
+			gtk::prelude::WidgetExt::activate_action(&window, "win.location", None).unwrap();
+			assert_eq!(
+				browser.path_mode.visible_child_name().as_deref(),
+				Some("address")
+			);
+			assert!(browser.address.selection_bounds().is_some());
+			browser
+				.address
+				.set_text(&folder.child("Folder").parse_name());
+			browser.address.emit_activate();
+			wait_until("typed path opened", || {
+				browser
+					.current()
+					.is_some_and(|current| current.equal(&folder.child("Folder")))
+			})
+			.await;
+			assert_eq!(
+				browser.path_mode.visible_child_name().as_deref(),
+				Some("breadcrumbs")
+			);
+			gtk::prelude::WidgetExt::activate_action(&window, "win.back", None).unwrap();
+			wait_until("returned from the typed path", || {
+				browser
+					.current()
+					.is_some_and(|current| current.equal(&folder))
+					&& browser.selection.n_items() == 2
+			})
+			.await;
 			assert_eq!(browser.view.visible_child_name().as_deref(), Some("grid"));
 			assert!(browser.selection.select_item(0, true));
 			gtk::prelude::WidgetExt::activate_action(&window, "win.view", None).unwrap();
@@ -1633,17 +2179,25 @@ mod tests {
 				Some("details")
 			);
 			assert!(browser.selection.is_selected(0));
+			let default_zoom = browser.zoom.value();
+			gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-in", None).unwrap();
+			assert!(browser.zoom.value() > default_zoom);
+			gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-reset", None).unwrap();
+			assert_eq!(browser.zoom.value(), default_zoom);
 
 			gtk::prelude::WidgetExt::activate_action(&window, "win.find", None).unwrap();
-			assert!(browser.search.is_search_mode());
-			let search = browser
-				.search
-				.child()
-				.and_downcast::<gtk::SearchEntry>()
-				.unwrap();
-			search.set_text("REPORT");
-			wait_until("filtered file list", || browser.selection.n_items() == 1).await;
-			browser.search.set_search_mode(false);
+			let search = &browser.search;
+			let nested = fixture.join("Folder/kairo-search-report.txt");
+			fs::write(&nested, b"nested").unwrap();
+			search.set_text("SEARCH-REPORT");
+			wait_until("global search found a nested file", || {
+				browser
+					.search_results
+					.contains_file(&gio::File::for_path(&nested))
+			})
+			.await;
+			fs::remove_file(nested).unwrap();
+			browser.clear_search();
 			wait_until("search cleared", || browser.selection.n_items() == 2).await;
 
 			gtk::prelude::WidgetExt::activate_action(&window, "win.hidden", None).unwrap();
@@ -1698,14 +2252,60 @@ mod tests {
 			})
 			.await;
 
-			wait_until("bookmarks loaded", || browser.saved.borrow().is_some()).await;
+			wait_until("bookmarks loaded", || {
+				browser.shared.saved.borrow().is_some()
+			})
+			.await;
+			assert!(!browser.shared.bookmarks.is_visible());
+			assert!(
+				find_label_matching(&browser.shared.bookmarks.parent().unwrap(), "Bookmarks").is_none()
+			);
 			gtk::prelude::WidgetExt::activate_action(&window, "win.bookmark", None).unwrap();
-			wait_until("bookmarks saved", || !browser.saving.get()).await;
+			wait_until("bookmarks saved", || !browser.shared.saving.get()).await;
 			let saved = crate::bookmarks::load().await.unwrap();
 			assert_eq!(saved.len(), 1);
 			assert!(saved[0].equal(&folder));
-			browser.change_bookmark(folder.clone(), false);
-			wait_until("bookmarks saved", || !browser.saving.get()).await;
+			let starred = gio::File::for_uri("kairo:///starred");
+			browser.navigate(starred.clone(), None);
+			wait_until("Starred shows the saved folder", || {
+				browser
+					.current()
+					.is_some_and(|current| current.equal(&starred))
+					&& browser
+						.entry_at(0)
+						.is_some_and(|(file, _)| file.equal(&folder))
+			})
+			.await;
+			browser.activate(0);
+			wait_until("Starred folder opens at its real path", || {
+				browser
+					.current()
+					.is_some_and(|current| current.equal(&folder))
+			})
+			.await;
+			browser.shared.split.set_show_sidebar(true);
+			let row = browser
+				.shared
+				.bookmarks
+				.first_child()
+				.and_downcast::<gtk::Button>()
+				.unwrap();
+			wait_until("bookmark row mapped", || row.is_mapped()).await;
+			let click = row
+				.observe_controllers()
+				.iter::<glib::Object>()
+				.filter_map(|controller| controller.unwrap().downcast::<gtk::GestureClick>().ok())
+				.find(|gesture| gesture.button() == gtk::gdk::BUTTON_SECONDARY)
+				.unwrap();
+			click.emit_by_name::<()>("pressed", &[&1i32, &10.0f64, &10.0f64]);
+			let popup = row.last_child().and_downcast::<gtk::PopoverMenu>().unwrap();
+			wait_until("bookmark menu mapped", || popup.is_mapped()).await;
+			let remove = find_label_matching(popup.upcast_ref(), "Remove from Bookmarks").unwrap();
+			assert!(remove.parent().unwrap().activate());
+			wait_until("bookmark removed", || {
+				!browser.shared.saving.get() && !browser.shared.bookmarks.is_visible()
+			})
+			.await;
 			assert!(crate::bookmarks::load().await.unwrap().is_empty());
 
 			gtk::prelude::WidgetExt::activate_action(&window, "win.new-folder", None).unwrap();
@@ -1950,6 +2550,7 @@ mod tests {
 			gtk::prelude::WidgetExt::activate_action(&window, "win.paste", None).unwrap();
 			wait_until("copy+paste created duplicate", || {
 				fixture.join("report (Copy).txt").is_file()
+					&& find_item_pos(&browser, "report (Copy).txt").is_some()
 					&& browser.operation.borrow().is_none()
 					&& browser.loading.borrow().is_none()
 			})
@@ -1962,6 +2563,7 @@ mod tests {
 				.unwrap();
 			wait_until("zip created", || {
 				fixture.join("report (Copy).zip").is_file()
+					&& find_item_pos(&browser, "report (Copy).zip").is_some()
 					&& browser.operation.borrow().is_none()
 					&& browser.loading.borrow().is_none()
 			})
@@ -1991,6 +2593,8 @@ mod tests {
 			gtk::prelude::WidgetExt::activate_action(&window, "win.extract-subfolder", None).unwrap();
 			wait_until("archive extracted to subfolder", || {
 				fixture.join("report (Copy)/report (Copy).txt").is_file()
+					&& find_item_pos(&browser, "report (Copy).txt").is_some()
+					&& find_item_pos(&browser, "Created").is_some()
 					&& browser.operation.borrow().is_none()
 					&& browser.loading.borrow().is_none()
 			})
@@ -2069,6 +2673,7 @@ mod tests {
 				assert!(!browser.prefer_hatchzip.get());
 				gtk::prelude::WidgetExt::activate_action(&window, "win.hatchzip-large", None).unwrap();
 				assert!(browser.prefer_hatchzip.get());
+				assert!(settings::Preferences::load().large);
 				gtk::prelude::WidgetExt::activate_action(&window, "win.hatchzip-large", None).unwrap();
 				assert!(!browser.prefer_hatchzip.get());
 
@@ -2093,7 +2698,9 @@ mod tests {
 
 				let hz_pos = find_item_pos(&browser, "hz-sample.zip").unwrap();
 				assert!(browser.selection.select_item(hz_pos, true));
-				gtk::prelude::WidgetExt::activate_action(&window, "win.hatchzip-extract", None).unwrap();
+				gtk::prelude::WidgetExt::activate_action(&window, "win.hatchzip-large", None).unwrap();
+				browser.save_preferences(|p| p.threshold = 0);
+				gtk::prelude::WidgetExt::activate_action(&window, "win.extract-here", None).unwrap();
 				wait_until("hatchzip dialog opened", || {
 					window.visible_dialog().is_some()
 				})
@@ -2126,6 +2733,7 @@ mod tests {
 					.unwrap()
 					.output;
 
+				let undo_before = browser.shared.undo.borrow().len();
 				hz_extract_btn.activate();
 				wait_until("hatchzip extraction completed", || {
 					window.visible_dialog().is_none()
@@ -2139,6 +2747,9 @@ mod tests {
 					fs::read(expected_out.join("report (Copy).txt")).unwrap(),
 					b"kairo"
 				);
+				assert!(undo_before > 1);
+				// Only the compression that created this consumed archive is obsolete.
+				assert_eq!(browser.shared.undo.borrow().len(), undo_before - 1);
 				let cleanup_target = if expected_out == *fixture {
 					expected_out.join("report (Copy).txt")
 				} else {
@@ -2345,15 +2956,15 @@ mod tests {
 
 			window.set_default_size(620, 510);
 			wait_until("compact sidebar breakpoint", || {
-				browser.split.is_collapsed()
+				browser.shared.split.is_collapsed()
 			})
 			.await;
-			assert!(!browser.split.shows_sidebar());
-			browser.split.set_show_sidebar(true);
+			assert!(!browser.shared.split.shows_sidebar());
+			browser.shared.split.set_show_sidebar(true);
 			browser.navigate(gio::File::for_path(fixture.join("Folder")), None);
 			wait_until(
 				"sidebar closes after selecting a folder in compact view",
-				|| !browser.split.shows_sidebar(),
+				|| !browser.shared.split.shows_sidebar(),
 			)
 			.await;
 
@@ -2361,6 +2972,67 @@ mod tests {
 		});
 	}
 
+	#[test]
+	#[ignore = "use KAIRO_BENCH=1 with tests/wayland.sh"]
+	fn large_directory_on_wayland() {
+		let root = PathBuf::from(std::env::var_os("KAIRO_TEST_ROOT").unwrap()).join("bench");
+		fs::create_dir(&root).unwrap();
+		adw::init().unwrap();
+		let app = adw::Application::builder()
+			.application_id("io.github.kairo.Benchmark")
+			.flags(gio::ApplicationFlags::NON_UNIQUE)
+			.build();
+		app.register(gio::Cancellable::NONE).unwrap();
+		glib::MainContext::default().block_on(async {
+			let (window, b) = build(&app);
+			window.present();
+			wait_until("mapped benchmark", || b.grid.is_mapped()).await;
+			for count in [1000, 10000, 100000] {
+				let root = root.join(count.to_string());
+				fs::create_dir(&root).unwrap();
+				for i in 0..count {
+					fs::File::create(root.join(format!("item-{i}.txt"))).unwrap();
+				}
+				b.entries.remove_all();
+				let start = std::time::Instant::now();
+				b.navigate(gio::File::for_path(&root), None);
+				while b.selection.n_items() == 0 || !b.grid.is_mapped() {
+					assert!(start.elapsed().as_secs() < 15);
+					glib::timeout_future(std::time::Duration::from_millis(5)).await;
+				}
+				let first = start.elapsed();
+				while b.loading.borrow().is_some()
+					|| b.selection.n_items() != count
+					|| b.sorted.pending() > 0
+				{
+					assert!(
+						start.elapsed().as_secs() < 90,
+						"listing stalled at {}",
+						b.selection.n_items()
+					);
+					glib::timeout_future(std::time::Duration::from_millis(10)).await;
+				}
+				let rss = fs::read_to_string("/proc/self/status")
+					.unwrap()
+					.lines()
+					.find(|l| l.starts_with("VmRSS"))
+					.unwrap()
+					.to_owned();
+				println!(
+					"Kairo UI {count} items · first {first:?} · sorted {:?} · {rss}",
+					start.elapsed()
+				);
+				assert!(first.as_secs() < 3);
+			}
+			b.search_files("no-such-match-kairo", false);
+			glib::timeout_future(std::time::Duration::from_millis(20)).await;
+			let start = std::time::Instant::now();
+			b.clear_search();
+			assert!(!b.search_results.running.get());
+			println!("Search cancellation {:?}", start.elapsed());
+			window.close();
+		});
+	}
 	async fn wait_until(stage: &str, condition: impl Fn() -> bool) {
 		for _ in 0..200 {
 			if condition() {

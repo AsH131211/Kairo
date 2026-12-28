@@ -1,5 +1,5 @@
 # Cargo build outputs
-/target/
+**/target/
 **/*.rs.bk
 *.pdb
 *.profraw

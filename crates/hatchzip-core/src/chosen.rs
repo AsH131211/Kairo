@@ -374,6 +374,24 @@ pub(crate) fn forget_pack(archive: &Path) {
 	}
 }
 
+pub(crate) fn recorded_archives() -> Vec<PathBuf> {
+	let Some(records) = dir().and_then(|d| fs::read_dir(d).ok()) else {
+		return Vec::new();
+	};
+	records
+		.flatten()
+		.filter_map(|entry| {
+			let path = entry.path();
+			if path.extension()? != "json" || !entry.file_type().ok()?.is_file() {
+				return None;
+			}
+			let record: Record = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+			read_at(path, &record.archive)?;
+			Some(record.archive)
+		})
+		.collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

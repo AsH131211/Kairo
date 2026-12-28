@@ -51,23 +51,26 @@ impl Browser {
 			move |monitor, mount| {
 				browser.rebuild_devices(monitor);
 				let root = mount.root();
-				if browser
-					.current()
-					.is_some_and(|folder| folder.equal(&root) || folder.has_prefix(&root))
-				{
-					browser.toast(&format!("{} disconnected", mount.name()));
-					browser.navigate(gio::File::for_path(glib::home_dir()), None);
+				for pane in std::iter::once(browser.clone()).chain(browser.peer.borrow().upgrade()) {
+					if pane
+						.current()
+						.is_some_and(|folder| folder.equal(&root) || folder.has_prefix(&root))
+					{
+						pane.toast(&format!("{} disconnected", mount.name()));
+						pane.navigate(gio::File::for_path(glib::home_dir()), None);
+					}
 				}
 			}
 		)));
 		self.rebuild_devices(&monitor);
 		self
+			.shared
 			.volume_watch
 			.replace(Some(VolumeWatch { monitor, handlers }));
 	}
 
 	fn rebuild_devices(self: &Rc<Self>, monitor: &gio::VolumeMonitor) {
-		clear(&self.devices);
+		clear(&self.shared.devices);
 		let volumes = monitor.volumes();
 		let mut mounts = monitor.mounts();
 		for volume in &volumes {
@@ -84,6 +87,7 @@ impl Browser {
 					#[strong]
 					volume,
 					move |row| {
+						let browser = browser.active_pane();
 						row.set_sensitive(false);
 						glib::spawn_future_local(clone!(
 							#[weak]
@@ -102,7 +106,7 @@ impl Browser {
 						));
 					}
 				));
-				self.devices.append(&row);
+				self.shared.devices.append(&row);
 			}
 		}
 		for mount in mounts {
@@ -113,19 +117,14 @@ impl Browser {
 				let row = location_button(&drive.name(), &drive.symbolic_icon());
 				row.set_tooltip_text(Some("No mountable volume"));
 				row.set_sensitive(false);
-				self.devices.append(&row);
+				self.shared.devices.append(&row);
 			}
 		}
 
-		if self.devices.first_child().is_none() {
-			let empty = gtk::Label::builder()
-				.label("No devices connected")
-				.xalign(0.0)
-				.margin_start(10)
-				.build();
-			empty.add_css_class("dim-label");
-			self.devices.append(&empty);
-		}
+		self
+			.shared
+			.devices
+			.set_visible(self.shared.devices.first_child().is_some());
 		self.sync_sidebar();
 	}
 
@@ -202,7 +201,7 @@ impl Browser {
 			));
 			row.append(&button);
 		}
-		self.devices.append(&row);
+		self.shared.devices.append(&row);
 	}
 
 	pub(super) async fn mount_device(&self, volume: &gio::Volume) -> Option<gio::File> {

@@ -1,77 +1,85 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{glib, glib::clone};
+use gtk::{gdk, glib, glib::clone};
 
-use super::{Browser, button, clear, folder_name, scroller};
+use super::{Browser, clear, folder_name, scroller};
 
 impl Browser {
-	pub(super) fn sidebar(self: &Rc<Self>) -> gtk::ScrolledWindow {
+	pub(super) fn sidebar(self: &Rc<Self>) -> gtk::Box {
 		let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
 
-		content.set_margin_top(16);
+		content.set_margin_top(12);
 		content.set_margin_bottom(10);
-		content.set_margin_start(10);
-		content.set_margin_end(10);
+		content.set_margin_start(12);
+		content.set_margin_end(12);
 
-		content.append(&heading("Places"));
-		self.places.append(&place(
-			"Home",
-			"user-home-symbolic",
-			&gio::File::for_path(glib::home_dir()),
-		));
-		use glib::UserDirectory::*;
-		for (directory, label, icon) in [
-			(Desktop, "Desktop", "user-desktop-symbolic"),
-			(Documents, "Documents", "folder-documents-symbolic"),
-			(Downloads, "Downloads", "folder-download-symbolic"),
-			(Pictures, "Pictures", "folder-pictures-symbolic"),
-			(Music, "Music", "folder-music-symbolic"),
-			(Videos, "Videos", "folder-videos-symbolic"),
+		self.shared.bookmarks.add_css_class("kairo-bookmarks");
+		self.shared.bookmarks.set_visible(false);
+
+		for (label, icon, folder) in [
+			(
+				"Home",
+				"user-home-symbolic",
+				gio::File::for_path(glib::home_dir()),
+			),
+			(
+				"Recent",
+				"document-open-recent-symbolic",
+				gio::File::for_uri(RECENT),
+			),
+			("Starred", "starred-symbolic", gio::File::for_uri(STARRED)),
+			(
+				"Trash",
+				"user-trash-symbolic",
+				gio::File::for_uri("trash:///"),
+			),
 		] {
-			let path = glib::user_special_dir(directory).unwrap_or_else(|| glib::home_dir().join(label));
-			self
-				.places
-				.append(&place(label, icon, &gio::File::for_path(path)));
-		}
-		self.places.append(&place(
-			"Trash",
-			"user-trash-symbolic",
-			&gio::File::for_uri("trash:///"),
-		));
-
-		content.append(&self.places);
-
-		let devices_heading = heading("Devices");
-		devices_heading.set_margin_top(20);
-		content.append(&devices_heading);
-		content.append(&self.devices);
-		for child in std::iter::successors(self.places.first_child(), gtk::Widget::next_sibling) {
-			if let Some(uri) = child
-				.downcast_ref::<gtk::Button>()
-				.and_then(|button| button.action_target_value())
-				.and_then(|variant| variant.get::<String>())
-				&& uri != "trash:///"
-			{
-				self.register_sidebar_folder(&child, gio::File::for_uri(&uri));
+			let row = place(label, icon, &folder);
+			match label {
+				"Home" => self.register_sidebar_folder(&row, folder),
+				"Recent" => row.set_tooltip_text(Some("Open recent files")),
+				"Starred" => {
+					row.set_tooltip_text(Some("Open bookmarked folders"));
+					self.register_sidebar_bookmark_area(&row);
+				}
+				"Trash" => row.set_tooltip_text(Some("Open Trash")),
+				_ => {}
 			}
+			self.shared.places.append(&row);
 		}
+		content.append(&self.shared.places);
 
-		let bookmark_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-		let bookmark_label = heading("Bookmarks");
-		bookmark_label.set_hexpand(true);
-		bookmark_header.append(&bookmark_label);
-		let add = button("list-add-symbolic", "Bookmark this folder", "bookmark");
-		add.add_css_class("flat");
-		bookmark_header.append(&add);
-		bookmark_header.set_margin_top(20);
-		self.register_sidebar_bookmark_area(&bookmark_header);
-		content.append(&bookmark_header);
-		content.append(&self.bookmarks);
+		self.register_sidebar_bookmark_area(&self.shared.bookmarks);
+		content.append(&self.shared.bookmarks);
 
-		let sidebar = scroller(&content);
+		self.shared.devices.add_css_class("kairo-devices");
+		self.shared.devices.set_visible(false);
+		content.append(&self.shared.devices);
+
+		let scroll = scroller(&content);
+		scroll.set_vexpand(true);
+		scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+
+		self
+			.shared
+			.bookmark_drop
+			.add_css_class("kairo-bookmark-drop");
+		self
+			.shared
+			.bookmark_drop
+			.append(&gtk::Image::from_icon_name("starred-symbolic"));
+		self
+			.shared
+			.bookmark_drop
+			.append(&gtk::Label::new(Some("Drop to bookmark")));
+		self.shared.bookmark_drop.set_visible(false);
+		self.register_sidebar_bookmark_area(&self.shared.bookmark_drop);
+
+		let sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
 		sidebar.add_css_class("kairo-sidebar");
-		sidebar.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+		sidebar.append(&scroll);
+		sidebar.append(&self.shared.bookmark_drop);
 		self.install_sidebar_drop(&sidebar);
 		sidebar
 	}
@@ -83,18 +91,19 @@ impl Browser {
 			async move {
 				match crate::bookmarks::load().await {
 					Ok(saved) => {
-						browser.saved.replace(Some(saved));
+						browser.shared.saved.replace(Some(saved));
 						browser.rebuild_bookmarks();
 					}
 					Err(error) => browser.toast(&format!("Could not read bookmarks · {error}")),
 				}
-				browser.update();
+				browser.update_bookmark_actions();
 			}
 		));
 	}
 
 	pub(super) fn is_bookmarked(&self, folder: &gio::File) -> bool {
 		self
+			.shared
 			.saved
 			.borrow()
 			.as_ref()
@@ -102,87 +111,123 @@ impl Browser {
 	}
 
 	pub(super) fn change_bookmark(self: &Rc<Self>, folder: gio::File, add: bool) {
-		if self.saving.get() {
+		if add {
+			self.add_bookmarks(vec![folder]);
+		} else if let Some(mut saved) = self.shared.saved.borrow().clone() {
+			saved.retain(|bookmark| !bookmark.equal(&folder));
+			self.save_bookmarks(saved, 0);
+		}
+	}
+
+	pub(super) fn add_bookmarks(self: &Rc<Self>, folders: Vec<gio::File>) {
+		if self.shared.saving.get() {
+			self.toast("Wait for the current bookmark to finish saving.");
 			return;
 		}
-		let Some(mut saved) = self.saved.borrow().clone() else {
+		let Some(mut saved) = self.shared.saved.borrow().clone() else {
+			self.toast("Bookmarks could not be loaded.");
 			return;
 		};
-		if add {
-			if saved.iter().any(|bookmark| bookmark.equal(&folder)) {
-				self.toast("This folder is already bookmarked.");
-				return;
+		let count = saved.len();
+		for folder in folders {
+			if folder.is_native() && !saved.iter().any(|bookmark| bookmark.equal(&folder)) {
+				saved.push(folder);
 			}
-			saved.push(folder);
-		} else {
-			saved.retain(|bookmark| !bookmark.equal(&folder));
 		}
+		if saved.len() == count {
+			self.toast("Already bookmarked.");
+			return;
+		}
+		let added = saved.len() - count;
+		self.save_bookmarks(saved, added);
+	}
 
-		self.saving.set(true);
-		self.bookmarks.set_sensitive(false);
-		self.update();
+	fn save_bookmarks(self: &Rc<Self>, saved: Vec<gio::File>, added: usize) {
+		if self.shared.saving.get() {
+			return;
+		}
+		self.shared.saving.set(true);
+		self.shared.bookmarks.set_sensitive(false);
+		self.update_bookmark_actions();
 		glib::spawn_future_local(clone!(
 			#[weak(rename_to = browser)]
 			self,
 			async move {
 				match crate::bookmarks::save(&saved).await {
 					Ok(()) => {
-						browser.saved.replace(Some(saved));
+						browser.shared.saved.replace(Some(saved));
 						browser.rebuild_bookmarks();
+						if added > 0 {
+							browser.toast(&if added == 1 {
+								"Folder bookmarked".into()
+							} else {
+								format!("{added} folders bookmarked")
+							});
+						}
 					}
 					Err(error) => browser.toast(&format!("Could not save bookmarks · {error}")),
 				}
-				browser.saving.set(false);
-				browser.bookmarks.set_sensitive(true);
-				browser.update();
+				browser.shared.saving.set(false);
+				browser.shared.bookmarks.set_sensitive(true);
+				browser.update_bookmark_actions();
 			}
 		));
 	}
 
-	fn rebuild_bookmarks(self: &Rc<Self>) {
-		clear(&self.bookmarks);
-		let saved = self.saved.borrow();
-		let Some(saved) = saved.as_ref() else { return };
-		if saved.is_empty() {
-			let empty = gtk::Label::builder()
-				.label("No bookmarks")
-				.xalign(0.0)
-				.margin_start(10)
-				.build();
-			empty.add_css_class("dim-label");
-			self.bookmarks.append(&empty);
-			return;
+	fn update_bookmark_actions(&self) {
+		self.update();
+		if let Some(peer) = self.peer.borrow().upgrade() {
+			peer.update();
 		}
+	}
+
+	fn rebuild_bookmarks(self: &Rc<Self>) {
+		clear(&self.shared.bookmarks);
+		let saved = self.shared.saved.borrow();
+		let Some(saved) = saved.as_ref() else { return };
+		self.shared.bookmarks.set_visible(!saved.is_empty());
 
 		for folder in saved {
-			let row = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-			let link = place(&folder_name(folder), "folder-symbolic", folder);
-			self.register_sidebar_folder(&row, folder.clone());
-			link.set_hexpand(true);
-			row.append(&link);
-
-			let remove = gtk::Button::builder()
-				.icon_name("list-remove-symbolic")
-				.tooltip_text("Remove bookmark")
-				.build();
-			remove.add_css_class("flat");
-			remove.update_property(&[gtk::accessible::Property::Label("Remove bookmark")]);
-			remove.connect_clicked(clone!(
-				#[weak(rename_to = browser)]
-				self,
-				#[strong]
-				folder,
-				move |_| browser.change_bookmark(folder.clone(), false)
-			));
-			row.append(&remove);
-			self.bookmarks.append(&row);
+			let row = place(&folder_name(folder), bookmark_icon(folder), folder);
+			self.register_sidebar_bookmark_row(&row, folder.clone());
+			install_bookmark_menu(&row);
+			self.shared.bookmarks.append(&row);
 		}
 		self.sync_sidebar();
+		for pane in std::iter::once(self.clone()).chain(self.peer.borrow().upgrade()) {
+			if pane.current().is_some_and(|folder| folder.uri() == STARRED) {
+				pane.refresh();
+			}
+		}
+	}
+
+	pub(super) fn collection(&self, folder: &gio::File) -> Option<Vec<gio::File>> {
+		match folder.uri().as_str() {
+			STARRED => Some(self.shared.saved.borrow().clone().unwrap_or_default()),
+			RECENT => Some(
+				gtk::RecentManager::default()
+					.items()
+					.into_iter()
+					.map(|recent| gio::File::for_uri(&recent.uri()))
+					.filter(gio::File::is_native)
+					.collect(),
+			),
+			_ => None,
+		}
 	}
 
 	pub(super) fn sync_sidebar(&self) {
-		let current = self.current();
-		for section in [&self.places, &self.devices, &self.bookmarks] {
+		let current = self
+			.shared
+			.active
+			.borrow()
+			.upgrade()
+			.and_then(|pane| pane.current());
+		for section in [
+			&self.shared.places,
+			&self.shared.devices,
+			&self.shared.bookmarks,
+		] {
 			for child in std::iter::successors(section.first_child(), gtk::Widget::next_sibling) {
 				let button = if let Some(row) = child.downcast_ref::<gtk::Box>() {
 					row.first_child().and_downcast::<gtk::Button>()
@@ -208,15 +253,90 @@ impl Browser {
 	}
 }
 
-fn heading(text: &str) -> gtk::Label {
-	let heading = gtk::Label::builder()
-		.label(text)
-		.xalign(0.0)
-		.margin_start(10)
-		.margin_bottom(4)
+const RECENT: &str = "kairo:///recent";
+const STARRED: &str = "kairo:///starred";
+
+pub(super) const COLLECTION_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::is-hidden,standard::is-symlink,standard::icon,standard::size,standard::content-type,time::modified";
+
+pub(super) fn collection_name(folder: &gio::File) -> Option<&'static str> {
+	match folder.uri().as_str() {
+		RECENT => Some("Recent"),
+		STARRED => Some("Starred"),
+		_ => None,
+	}
+}
+
+pub(super) async fn collection_entries(files: Vec<gio::File>) -> Vec<glib::BoxedAnyObject> {
+	let mut items = Vec::new();
+	for file in files {
+		if let Ok(info) = file
+			.query_info_future(
+				COLLECTION_ATTRIBUTES,
+				gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+				glib::Priority::DEFAULT,
+			)
+			.await
+		{
+			items.push(crate::views::Entry::at(info, Some(file)));
+		}
+	}
+	items
+}
+
+fn bookmark_icon(folder: &gio::File) -> &'static str {
+	use glib::UserDirectory::*;
+
+	let Some(path) = folder.path() else {
+		return "folder-symbolic";
+	};
+	for (directory, icon) in [
+		(Desktop, "user-desktop-symbolic"),
+		(Documents, "folder-documents-symbolic"),
+		(Downloads, "folder-download-symbolic"),
+		(Music, "folder-music-symbolic"),
+		(Pictures, "folder-pictures-symbolic"),
+		(PublicShare, "folder-publicshare-symbolic"),
+		(Templates, "folder-templates-symbolic"),
+		(Videos, "folder-videos-symbolic"),
+	] {
+		if glib::user_special_dir(directory).as_ref() == Some(&path) {
+			return icon;
+		}
+	}
+	"folder-symbolic"
+}
+
+fn install_bookmark_menu(row: &gtk::Button) {
+	let click = gtk::GestureClick::builder()
+		.button(gdk::BUTTON_SECONDARY)
+		.propagation_phase(gtk::PropagationPhase::Capture)
 		.build();
-	heading.add_css_class("kairo-sidebar-heading");
-	heading
+	click.connect_pressed(clone!(
+		#[weak]
+		row,
+		move |gesture, _, x, y| {
+			gesture.set_state(gtk::EventSequenceState::Claimed);
+			let menu = gio::Menu::new();
+			let remove = gio::MenuItem::new(Some("Remove from Bookmarks"), None);
+			remove.set_action_and_target_value(
+				Some("win.remove-bookmark"),
+				row.action_target_value().as_ref(),
+			);
+			menu.append_item(&remove);
+
+			let popup = gtk::PopoverMenu::from_model(Some(&menu));
+			popup.set_parent(&row);
+			popup.set_has_arrow(false);
+			popup.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+			popup.connect_closed(|popup| {
+				// GTK closes the menu before resolving the window action.
+				let popup = popup.clone();
+				glib::idle_add_local_once(move || popup.unparent());
+			});
+			popup.popup();
+		}
+	));
+	row.add_controller(click);
 }
 
 pub(super) fn place(text: &str, icon: &str, folder: &gio::File) -> gtk::Button {

@@ -1,6 +1,6 @@
 use gio::prelude::*;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct History {
 	folders: Vec<gio::File>,
 	cursor: usize,

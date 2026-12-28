@@ -943,3 +943,89 @@ fn undo_keeps_a_copied_folder_when_a_child_was_edited() {
 	assert_eq!(remaining.len(), 1);
 	assert_eq!(fs::read(child).unwrap(), b"edited after copying");
 }
+
+#[test]
+fn transfer_conflicts_preserve_originals_and_undo_replacement() {
+	use kairo_fs::Conflict;
+	let context = glib::MainContext::new();
+	for decision in [
+		Conflict::Cancel,
+		Conflict::Skip,
+		Conflict::Replace,
+		Conflict::KeepBoth,
+	] {
+		let root = Fixture::new();
+		let src = root.0.join("note.txt");
+		let folder = root.0.join("dest");
+		fs::create_dir(&folder).unwrap();
+		let dst = folder.join("note.txt");
+		let other = folder.join("note (Copy).txt");
+		fs::write(&src, b"new").unwrap();
+		fs::write(&dst, b"old").unwrap();
+		let mut progress = Progress::with_undo();
+		progress.on_conflict(move |_| decision);
+		let progress = Arc::new(progress);
+		let result = context.block_on(kairo_fs::run(
+			Job::Transfer {
+				sources: vec![src.clone()],
+				folder,
+				moving: true,
+			},
+			gio::Cancellable::new(),
+			progress.clone(),
+		));
+		assert_eq!(result.error.is_some(), decision == Conflict::Cancel);
+		if matches!(decision, Conflict::KeepBoth | Conflict::Replace) {
+			assert_eq!(result.completed, 1);
+			assert_eq!(
+				fs::read(&other).unwrap(),
+				if decision == Conflict::Replace {
+					b"old"
+				} else {
+					b"new"
+				}
+			);
+			let (outcome, remaining) = context.block_on(kairo_fs::undo(
+				progress.take_undo(),
+				gio::Cancellable::new(),
+				progress,
+			));
+			assert!(remaining.is_empty(), "{outcome:?}");
+		}
+		assert_eq!(fs::read(&src).unwrap(), b"new");
+		assert_eq!(fs::read(&dst).unwrap(), b"old");
+		assert!(!other.exists());
+	}
+}
+
+#[test]
+fn cancelled_paused_copy_never_publishes_partial_data() {
+	let root = Fixture::new();
+	let src = root.0.join("payload");
+	let folder = root.0.join("target");
+	fs::create_dir(&folder).unwrap();
+	fs::write(&src, b"original").unwrap();
+	let cancel = gio::Cancellable::new();
+	let trigger = cancel.clone();
+	let progress = Arc::new(Progress::default());
+	progress
+		.paused
+		.store(true, std::sync::atomic::Ordering::Relaxed);
+	let thread = std::thread::spawn(move || {
+		std::thread::sleep(std::time::Duration::from_millis(80));
+		trigger.cancel()
+	});
+	let result = glib::MainContext::new().block_on(kairo_fs::run(
+		Job::Transfer {
+			sources: vec![src.clone()],
+			folder: folder.clone(),
+			moving: false,
+		},
+		cancel,
+		progress,
+	));
+	thread.join().unwrap();
+	assert!(result.error.is_some());
+	assert_eq!(fs::read(&src).unwrap(), b"original");
+	assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+}

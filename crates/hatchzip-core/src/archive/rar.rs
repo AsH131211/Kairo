@@ -2044,7 +2044,7 @@ mod tests {
 	use super::*;
 
 	/// A check value made by RAR 6.24 for the password "secret", copied from
-	/// the encryption record of `crates/cli/tests/fixtures/rar/rar5-pw`.
+	/// the encryption record of `tests/fixtures/rar/rar5-pw`.
 	#[test]
 	fn the_rar5_check_value_tells_right_from_wrong() {
 		let record = fixture_record();
@@ -2058,7 +2058,7 @@ mod tests {
 
 	fn fixture_record() -> Vec<u8> {
 		let path =
-			Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/tests/fixtures/rar/rar5-pw/set.part1.rar");
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar/rar5-pw/set.part1.rar");
 		let bytes = std::fs::read(path).unwrap();
 		// Find the first file header and return its encryption record.
 		let mut pos = 8usize;

@@ -18,12 +18,26 @@ use hatchzip_core::{
 
 use crate::operations::Progress;
 
-/// Minimum archive size (256 MiB) where "Use HatchZip for Large Archives" prefers HatchZip.
+/// Default archive size threshold (256 MiB) where "Use HatchZip for Large Archives" prefers HatchZip.
 pub const HATCHZIP_LARGE_THRESHOLD: u64 = 256 * 1024 * 1024;
 
 const HATCHZIP_EXTENSIONS: &[&str] = &[
-	".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tbz", ".tzst", ".zip",
-	".7z", ".tar", ".001", ".z01",
+	#[cfg(feature = "rar")]
+	".rar",
+	".tar.gz",
+	".tar.xz",
+	".tar.bz2",
+	".tar.zst",
+	".tgz",
+	".txz",
+	".tbz2",
+	".tbz",
+	".tzst",
+	".zip",
+	".7z",
+	".tar",
+	".001",
+	".z01",
 ];
 
 #[derive(Clone, Debug)]
@@ -32,6 +46,7 @@ pub struct HatchzipPlan {
 	pub display_name: String,
 	pub output: PathBuf,
 	pub resuming: bool,
+	pub finalizing: bool,
 	pub keep_locked: bool,
 	pub free: u64,
 	pub needed_in_place: u64,
@@ -65,6 +80,7 @@ pub fn hatchzip_has_journal(archive: &Path) -> bool {
 	session::locate(archive).is_ok_and(|(_, paths)| paths.exists())
 }
 
+// Linux can lack both an absolute HOME and XDG_STATE_HOME.
 fn ensure_state_dir() {
 	if !session::has_state_dir() {
 		session::set_state_dir(glib::user_data_dir().join("hatchzip"));
@@ -107,6 +123,7 @@ pub fn hatchzip_inspect(
 				display_name: session::display_name(&job),
 				output: target_out,
 				resuming: false,
+				finalizing: false,
 				keep_locked: false,
 				free: plan_in_place.free,
 				needed_in_place: plan_in_place.in_place_needs,
@@ -134,6 +151,7 @@ pub fn hatchzip_inspect(
 				display_name: session::display_name(&job),
 				output: journal.output,
 				resuming: true,
+				finalizing: false,
 				keep_locked: journal.keep,
 				free: plan.free,
 				needed_in_place: plan.in_place_needs,
@@ -150,30 +168,36 @@ pub fn hatchzip_inspect(
 				remaining_size: job.remaining_size(),
 			})
 		}
-		State::Orphan(journal) => Ok(HatchzipPlan {
-			primary: primary.clone(),
-			display_name: primary
-				.file_name()
-				.unwrap_or_default()
-				.to_string_lossy()
-				.into_owned(),
-			output: journal.output,
-			resuming: true,
-			keep_locked: journal.keep,
-			free: 0,
-			needed_in_place: 0,
-			needed_keep: 0,
-			in_place_fits: true,
-			keep_fits: true,
-			free_after_in_place: 0,
-			free_after_keep: 0,
-			reclaims: true,
-			archive_kept_whole: false,
-			in_place_refusal: None,
-			existing_conflicts: Vec::new(),
-			total_size: journal.total_size,
-			remaining_size: 0,
-		}),
+		// The last unit was committed. No readable job remains to plan.
+		State::Orphan(journal) => {
+			let free = session::free_space(&journal.output)
+				.map_err(|e| HatchzipInspectError::Other(format!("{e:#}")))?;
+			Ok(HatchzipPlan {
+				primary: primary.clone(),
+				display_name: primary
+					.file_name()
+					.unwrap_or_default()
+					.to_string_lossy()
+					.into_owned(),
+				output: journal.output,
+				resuming: true,
+				finalizing: true,
+				keep_locked: journal.keep,
+				free,
+				needed_in_place: 0,
+				needed_keep: 0,
+				in_place_fits: true,
+				keep_fits: true,
+				free_after_in_place: free,
+				free_after_keep: free,
+				reclaims: false,
+				archive_kept_whole: false,
+				in_place_refusal: None,
+				existing_conflicts: Vec::new(),
+				total_size: journal.total_size,
+				remaining_size: 0,
+			})
+		}
 	}
 }
 
@@ -197,10 +221,8 @@ pub(crate) fn extract(
 		State::Orphan(mut journal) => {
 			let done = engine::finish_orphaned(&mut journal, &paths).map_err(|err| format!("{err:#}"))?;
 			progress.completed.fetch_add(1, Ordering::Relaxed);
-			return match done.notice() {
-				Some(notice) => Err(notice),
-				None => Ok(()),
-			};
+			*progress.notice.lock().unwrap() = done.notice().map(crate::Notice::Finished);
+			return Ok(());
 		}
 		State::Resume(job, journal) => {
 			let keep =
@@ -253,6 +275,9 @@ pub(crate) fn extract(
 	progress
 		.total_bytes
 		.store(journal.total_size, Ordering::Relaxed);
+	progress
+		.initial_bytes
+		.store(initial_done, Ordering::Relaxed);
 	progress.bytes.store(initial_done, Ordering::Relaxed);
 
 	let stop = Arc::new(AtomicBool::new(cancel.is_cancelled()));
@@ -262,6 +287,7 @@ pub(crate) fn extract(
 	});
 
 	let prog_bytes = progress.clone();
+	let entries = progress.clone();
 	let run = Run {
 		job,
 		journal,
@@ -271,6 +297,7 @@ pub(crate) fn extract(
 			on_bytes: Box::new(move |n| {
 				prog_bytes.bytes.fetch_add(n, Ordering::Relaxed);
 			}),
+			on_entry: Box::new(move |p| *entries.entry.lock().unwrap() = Some(p.to_owned())),
 			on_commit: Box::new(|_| {}),
 		},
 		keep_free: 0,
@@ -284,15 +311,13 @@ pub(crate) fn extract(
 	match outcome {
 		Ok(engine::Outcome::Finished(done)) => {
 			progress.completed.fetch_add(1, Ordering::Relaxed);
-			if let Some(notice) = done.notice() {
-				Err(notice)
-			} else {
-				Ok(())
-			}
+			*progress.notice.lock().unwrap() = done.notice().map(crate::Notice::Finished);
+			Ok(())
 		}
-		Ok(engine::Outcome::Paused) => Err(
-			"HatchZip extraction paused (progress saved — resume or restore from context menu)".into(),
-		),
+		Ok(engine::Outcome::Paused) => {
+			*progress.notice.lock().unwrap() = Some(crate::Notice::Paused);
+			Ok(())
+		}
 		Err(err) => Err(format!("{err:#}")),
 	}
 }
@@ -317,6 +342,42 @@ fn classify_open_error(err: anyhow::Error) -> HatchzipInspectError {
 	}
 }
 
+pub fn interrupted_archives() -> Vec<PathBuf> {
+	ensure_state_dir();
+	session::interrupted_archives()
+}
+pub fn verify_archive(archive: &Path, password: Option<&str>) -> Result<String, String> {
+	ensure_state_dir();
+	let (primary, paths) = session::locate(archive).map_err(|e| format!("{e:#}"))?;
+	let State::Fresh(job, _) = session::open(
+		&primary,
+		&paths,
+		Output::Default,
+		None,
+		false,
+		password,
+		&Arc::new(Reads::default()),
+	)
+	.map_err(|e| format!("{e:#}"))?
+	else {
+		return Err("Resume or restore this archive first".into());
+	};
+	let mut checks = vec!["Archive data"];
+	if let Some(file) = session::find_checksum_file(&job.storage) {
+		file
+			.check(&job.storage, &|| false)
+			.map_err(|e| format!("{e:#}"))?;
+		checks.push("SHA-256");
+	}
+	if session::check_sfv(&job.storage, &|| false)
+		.map_err(|e| format!("{e:#}"))?
+		.is_some()
+	{
+		checks.push("SFV");
+	}
+	job.verify(&|_| {}).map_err(|e| format!("{e:#}"))?;
+	Ok(format!("{} verified", checks.join(", ")))
+}
 #[cfg(test)]
 mod tests {
 	use std::fs;
@@ -324,6 +385,23 @@ mod tests {
 	use super::*;
 	use crate::{ArchiveFormat, Job, operations};
 
+	#[test]
+	fn job_debug_redacts_archive_password() {
+		let job = Job::HatchzipExtract {
+			archive: "a.zip".into(),
+			destination: "out".into(),
+			keep_archive: true,
+			replace_existing: false,
+			password: Some(String::from("example-secret").into()),
+		};
+		let log = format!("{job:?}");
+		assert!(!log.contains("example-secret"));
+		assert!(log.contains("[redacted]"));
+		assert_eq!(
+			is_hatchzip_archive(OsStr::new("archive.RAR")),
+			cfg!(feature = "rar")
+		);
+	}
 	#[test]
 	fn pause_inspect_restore_and_resume_roundtrip() {
 		let dir = std::env::temp_dir().join(format!(
@@ -342,12 +420,17 @@ mod tests {
 		});
 		assert_eq!(compressed.completed, 1, "{:?}", compressed.error);
 
+		assert!(verify_archive(&archive, None).is_ok());
+		let checksum = dir.join("sample.zip.sha256");
+		fs::write(&checksum, format!("{}  sample.zip\n", "0".repeat(64))).unwrap();
+		assert!(verify_archive(&archive, None).is_err());
+		fs::remove_file(checksum).unwrap();
 		// Cancel right as HatchZip enters Run::execute so a journal is created cleanly.
 		let paused_cancel = gio::Cancellable::new();
 		paused_cancel.cancel();
 		let out_a = dir.join("out_restore");
 		let progress = Arc::new(Progress::default());
-		let err = extract(
+		extract(
 			&archive,
 			&out_a,
 			false,
@@ -356,8 +439,12 @@ mod tests {
 			&paused_cancel,
 			&progress,
 		)
-		.unwrap_err();
-		assert!(err.contains("paused"), "unexpected error: {err}");
+		.unwrap();
+		assert_eq!(
+			progress.notice.lock().unwrap().take(),
+			Some(crate::Notice::Paused)
+		);
+		assert!(interrupted_archives().contains(&archive));
 		assert!(hatchzip_has_journal(&archive));
 
 		let plan = hatchzip_inspect(&archive, None, None).unwrap();
@@ -370,7 +457,7 @@ mod tests {
 
 		// Pause again and resume to completion via a fresh Cancellable.
 		let out_b = dir.join("out_resume");
-		let err = extract(
+		extract(
 			&archive,
 			&out_b,
 			false,
@@ -379,8 +466,12 @@ mod tests {
 			&paused_cancel,
 			&progress,
 		)
-		.unwrap_err();
-		assert!(err.contains("paused"), "unexpected error: {err}");
+		.unwrap();
+		assert_eq!(
+			progress.notice.lock().unwrap().take(),
+			Some(crate::Notice::Paused)
+		);
+		assert!(interrupted_archives().contains(&archive));
 		assert!(hatchzip_has_journal(&archive));
 
 		extract(
@@ -395,6 +486,10 @@ mod tests {
 		.unwrap();
 		assert!(!hatchzip_has_journal(&archive));
 		assert!(!archive.exists());
+		assert_eq!(
+			progress.entry.lock().unwrap().as_deref(),
+			Some(Path::new("note.txt"))
+		);
 		assert_eq!(
 			fs::read(out_b.join("note.txt")).unwrap(),
 			b"hatchzip-resume-restore"

@@ -58,6 +58,7 @@ pub async fn copy_files(
 			Ok(result) => result.err(),
 			Err(_) => Some("The device transfer stopped unexpectedly".into()),
 		},
+		notice: None,
 		permission_denied: false,
 	}
 }
@@ -109,6 +110,7 @@ fn copy_entry(
 			created.push(destination.clone());
 		}
 		gio::FileType::Regular => {
+			*progress.entry.lock().unwrap() = source.basename();
 			let input = source.read(Some(cancel))?;
 			let output = destination.create(gio::FileCreateFlags::NONE, Some(cancel))?;
 			created.push(destination.clone());
@@ -119,6 +121,7 @@ fn copy_entry(
 			let transfer = (|| {
 				let mut total = 0u64;
 				loop {
+					progress.checkpoint(cancel);
 					let bytes = input.read_bytes(256 * 1024, Some(cancel))?;
 					if bytes.is_empty() {
 						if info.has_attribute("standard::size")

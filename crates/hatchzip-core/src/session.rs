@@ -1877,6 +1877,15 @@ fn check_spelling(
 	Ok(())
 }
 
+/// Candidates from this user's extraction records. Opening still validates the journal.
+pub fn interrupted_archives() -> Vec<PathBuf> {
+	let mut paths = crate::chosen::recorded_archives();
+	paths.retain(|p| locate(p).is_ok_and(|(_, paths)| paths.exists()));
+	paths.sort();
+	paths.dedup();
+	paths
+}
+
 #[cfg(test)]
 mod tests {
 	use std::io::Write;
@@ -2068,6 +2077,7 @@ mod tests {
 				stop: &stop,
 				progress: crate::engine::Progress {
 					on_bytes: Box::new(|_| {}),
+					on_entry: Box::new(|_| {}),
 					on_commit: Box::new(|_| {}),
 				},
 				keep_free: 0,
