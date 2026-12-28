@@ -15,19 +15,38 @@ pub async fn load() -> Result<Vec<gio::File>, String> {
 		Err(error) => return Err(error.to_string()),
 	};
 
-	let content = std::str::from_utf8(&data).map_err(|error| error.to_string())?;
+	Ok(parse(&data))
+}
+fn parse(data: &[u8]) -> Vec<gio::File> {
+	let mut skipped = 0;
 	let mut bookmarks: Vec<gio::File> = Vec::new();
-	for uri in content.lines() {
+	for line in data.split(|&c| c == b'\n') {
+		let Ok(uri) = std::str::from_utf8(line).map(str::trim) else {
+			skipped += 1;
+			continue;
+		};
+		if uri.is_empty() {
+			continue;
+		}
+		if !(uri.starts_with("file:///") || uri.starts_with("file://localhost/")) || uri.contains('\0')
+		{
+			skipped += 1;
+			continue;
+		}
 		let file = gio::File::for_uri(uri);
-		if !uri.starts_with("file://") || !file.is_native() {
-			return Err("A bookmark does not identify a local folder".into());
+		if !file.is_native() || file.path().is_none() {
+			skipped += 1;
+			continue;
 		}
 		if !bookmarks.iter().any(|bookmark| bookmark.equal(&file)) {
 			bookmarks.push(file);
 		}
 	}
 
-	Ok(bookmarks)
+	if skipped > 0 {
+		eprintln!("Skipped {skipped} invalid or non-local bookmarks");
+	}
+	bookmarks
 }
 
 pub async fn save(bookmarks: &[gio::File]) -> Result<(), String> {

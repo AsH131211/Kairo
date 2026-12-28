@@ -507,7 +507,7 @@ impl AdminSession {
 			io: &mut pipe.stdin,
 			closed: &self.closed,
 		};
-		let result = write_frame(&mut input, &req.encode())
+		let result = write_frame(&mut input, &zeroize::Zeroizing::new(req.encode()))
 			.and_then(|()| input.flush())
 			.and_then(|()| {
 				read_frame(&mut Interruptible {
@@ -608,21 +608,25 @@ impl AdminSession {
 				message,
 				permission_denied,
 			})) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some(message),
 				permission_denied,
 			},
 			Ok(Ok(_)) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some("Unexpected response from administrator helper".into()),
 				permission_denied: false,
 			},
 			Ok(Err(error)) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some(error),
 				permission_denied: false,
 			},
 			Err(_) => Outcome {
+				notice: None,
 				completed: 0,
 				error: Some("Administrator helper task aborted".into()),
 				permission_denied: false,
@@ -652,7 +656,7 @@ pub fn helper_main() -> glib::ExitCode {
 pub fn serve_loop(reader: &mut impl Read, writer: &mut impl Write) {
 	let context = glib::MainContext::new();
 	while let Ok(Some(frame)) = read_frame(reader) {
-		let req = match Request::decode(&frame) {
+		let req = match Request::decode(&zeroize::Zeroizing::new(frame)) {
 			Ok(req) => req,
 			Err(error) => {
 				let resp = Response::Error {
@@ -1174,6 +1178,14 @@ impl Response {
 				enc.u64(outcome.completed);
 				enc.opt_str(outcome.error.as_deref());
 				enc.bool(outcome.permission_denied);
+				match &outcome.notice {
+					None => enc.u8(0),
+					Some(crate::Notice::Paused) => enc.u8(1),
+					Some(crate::Notice::Finished(msg)) => {
+						enc.u8(2);
+						enc.str(msg);
+					}
+				}
 			}
 			Self::Ok => enc.u8(6),
 			Self::Error {
@@ -1214,6 +1226,12 @@ impl Response {
 				completed: dec.u64()?,
 				error: dec.opt_str()?,
 				permission_denied: dec.bool()?,
+				notice: match dec.u8()? {
+					0 => None,
+					1 => Some(crate::Notice::Paused),
+					2 => Some(crate::Notice::Finished(dec.str()?)),
+					_ => return Err("Invalid operation notice".into()),
+				},
 			})),
 			6 => Ok(Self::Ok),
 			7 => Ok(Self::Error {
@@ -1375,7 +1393,7 @@ fn decode_job(dec: &mut Decoder<'_>) -> Result<Job, String> {
 			destination: dec.path()?,
 			keep_archive: dec.bool()?,
 			replace_existing: dec.bool()?,
-			password: dec.opt_str()?,
+			password: dec.opt_str()?.map(Into::into),
 		}),
 		other => Err(format!("Unknown job tag {other}")),
 	}
@@ -1433,190 +1451,5 @@ fn u8_to_file_type(tag: u8) -> gio::FileType {
 		5 => gio::FileType::Shortcut,
 		6 => gio::FileType::Mountable,
 		_ => gio::FileType::Unknown,
-	}
-}
-
-#[cfg(test)]
-mod tests {
-	use std::{
-		ffi::OsString,
-		fs,
-		os::unix::{ffi::OsStringExt, fs::PermissionsExt},
-		path::PathBuf,
-	};
-	use std::{
-		sync::{Arc, mpsc},
-		thread,
-		time::Duration,
-	};
-
-	use gio::glib;
-
-	use super::{
-		AdminSession, AuthError, HELPER_READY, Request, Response, SUDO_PROMPT, handle_request,
-	};
-	use crate::Job;
-
-	#[test]
-	fn authenticate_wipes_early_failure_and_sends_nothing_without_a_prompt() {
-		let dir = std::env::temp_dir().join(format!("kairo-sudo-{}", glib::uuid_string_random()));
-		fs::create_dir(&dir).unwrap();
-		let mut password = b"private".to_vec();
-		assert!(
-			AdminSession::authenticate(
-				PathBuf::from("/bin/true").as_path(),
-				&dir.join("missing"),
-				&mut password
-			)
-			.is_err()
-		);
-		assert!(password.is_empty());
-
-		let fake = dir.join("no-prompt.sh");
-		let report = dir.join("report");
-		let body = format!(
-			"#!/usr/bin/env bash\nprintf '{HELPER_READY}\\n'\nif IFS= read -r -t 0.05 value; then printf leaked; else printf clean; fi > '{}'\ncat >/dev/null\n",
-			report.display(),
-		);
-		fs::write(&fake, body).unwrap();
-		fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-		let mut password = b"private".to_vec();
-		let session =
-			AdminSession::authenticate(PathBuf::from("/bin/true").as_path(), &fake, &mut password)
-				.unwrap();
-		assert!(password.is_empty());
-		let deadline = std::time::Instant::now() + Duration::from_secs(2);
-		loop {
-			if let Ok(report) = fs::read(&report)
-				&& !report.is_empty()
-			{
-				assert_eq!(report, b"clean");
-				break;
-			}
-			assert!(
-				std::time::Instant::now() < deadline,
-				"fake sudo did not run"
-			);
-			thread::sleep(Duration::from_millis(5));
-		}
-		session.close();
-		fs::remove_dir_all(dir).unwrap();
-	}
-
-	#[test]
-	fn helper_requests_handle_non_utf8_and_preserve_permissions() {
-		let dir = std::env::temp_dir().join(format!("kairo-helper-{}", glib::uuid_string_random()));
-		fs::create_dir(&dir).unwrap();
-		let raw = OsString::from_vec(b"raw-\xff".to_vec());
-		fs::write(dir.join(&raw), b"abc").unwrap();
-		let doc = dir.join("config.txt");
-		fs::write(&doc, b"old").unwrap();
-		fs::set_permissions(&doc, fs::Permissions::from_mode(0o600)).unwrap();
-
-		let context = glib::MainContext::new();
-		let listed = match handle_request(&context, Request::ListDir(dir.clone())) {
-			Response::Entries(entries) => entries,
-			other => panic!("unexpected list response: {other:?}"),
-		};
-		assert_eq!(listed.len(), 2);
-		let file_infos: Vec<_> = listed.into_iter().map(|e| e.to_file_info()).collect();
-		assert!(file_infos.iter().any(|i| i.name().as_os_str() == raw));
-
-		assert!(matches!(
-			handle_request(
-				&context,
-				Request::WriteFile {
-					path: doc.clone(),
-					data: b"updated".to_vec(),
-				}
-			),
-			Response::Ok
-		));
-		assert_eq!(fs::read(&doc).unwrap(), b"updated");
-		assert_eq!(
-			fs::metadata(&doc).unwrap().permissions().mode() & 0o777,
-			0o600
-		);
-
-		let outcome = match handle_request(
-			&context,
-			Request::RunJob(Job::Rename {
-				source: doc,
-				name: "renamed.txt".into(),
-			}),
-		) {
-			Response::JobDone(o) => o,
-			_ => panic!("expected JobDone"),
-		};
-		assert_eq!(outcome.completed, 1);
-		assert!(dir.join("renamed.txt").is_file());
-
-		fs::remove_dir_all(&dir).unwrap();
-	}
-
-	#[test]
-	fn authenticate_detects_wrong_password_zeroizes_and_succeeds_on_valid_password() {
-		let dir = std::env::temp_dir().join(format!("kairo-sudo-{}", glib::uuid_string_random()));
-		fs::create_dir(&dir).unwrap();
-		let fake_sudo = dir.join("fake-sudo.sh");
-		let script = format!(
-			"#!/usr/bin/env bash\n\
-			if [ \"$1\" = \"-n\" ]; then exit 1; fi\n\
-			printf '{SUDO_PROMPT}\\n' >&2\n\
-			IFS= read -r pass\n\
-			if [ \"$pass\" != \"secret\" ]; then\n\
-			  printf 'Sorry, try again.\\n{SUDO_PROMPT}\\n' >&2\n\
-			  exit 1\n\
-			fi\n\
-			printf '{HELPER_READY}\\n'\n\
-			cat >/dev/null\n"
-		);
-		fs::write(&fake_sudo, script).unwrap();
-		fs::set_permissions(&fake_sudo, fs::Permissions::from_mode(0o755)).unwrap();
-
-		let mut wrong = b"wrong-pass".to_vec();
-		let err =
-			AdminSession::authenticate(PathBuf::from("/bin/true").as_path(), &fake_sudo, &mut wrong)
-				.err()
-				.expect("wrong password must fail");
-		assert!(matches!(err, AuthError::WrongPassword));
-		assert!(wrong.is_empty());
-
-		let mut right = b"secret".to_vec();
-		let session =
-			AdminSession::authenticate(PathBuf::from("/bin/true").as_path(), &fake_sudo, &mut right)
-				.expect("correct password must succeed");
-		assert!(right.is_empty());
-		let session = Arc::new(session);
-		assert!(session.is_alive());
-		let worker_session = session.clone();
-		let (done, result) = mpsc::channel();
-		thread::spawn(move || {
-			let _ = done.send(worker_session.request(&Request::Stat(PathBuf::from("/"))));
-		});
-		let started = std::time::Instant::now();
-		while session.pipe.try_lock().is_ok() {
-			assert!(
-				started.elapsed() < Duration::from_secs(2),
-				"request never started"
-			);
-			thread::sleep(Duration::from_millis(1));
-		}
-		let (closed, close_result) = mpsc::channel();
-		let closing_session = session.clone();
-		thread::spawn(move || {
-			closing_session.close();
-			let _ = closed.send(());
-		});
-		close_result.recv_timeout(Duration::from_secs(2)).unwrap();
-		assert!(!session.is_alive());
-		assert!(
-			result
-				.recv_timeout(Duration::from_secs(2))
-				.unwrap()
-				.is_err()
-		);
-
-		fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -60,8 +60,15 @@ impl Browser {
 			});
 
 		let open_section = gio::Menu::new();
+		if self.current().is_some_and(|f| f.uri() == "trash:///") {
+			open_section.append(
+				Some("Restore to Original Location"),
+				Some("win.restore-trash"),
+			);
+		}
 		open_section.append(Some("Open"), Some("win.open"));
 		if single_dir {
+			open_section.append(Some("Open in New Tab"), Some("win.open-tab"));
 			open_section.append(Some("Open in New Window"), Some("win.open-new-window"));
 		}
 		if single_file && is_local {
@@ -144,6 +151,7 @@ impl Browser {
 						Some("Extract with HatchZip (Large Files)…"),
 						Some("win.hatchzip-extract"),
 					);
+					archive_section.append(Some("Verify Archive"), Some("win.verify-archive"));
 				}
 			}
 			let compress_sub = gio::Menu::new();
@@ -259,6 +267,15 @@ impl Browser {
 			menu.append_section(None, &tools_section);
 		}
 
+		if self
+			.current()
+			.is_some_and(|folder| folder.uri() == "trash:///")
+		{
+			let trash_section = gio::Menu::new();
+			trash_section.append(Some("Empty Trash…"), Some("win.empty-trash"));
+			menu.append_section(None, &trash_section);
+		}
+
 		let props_section = gio::Menu::new();
 		props_section.append(Some("Properties"), Some("win.properties"));
 		menu.append_section(None, &props_section);
@@ -268,6 +285,28 @@ impl Browser {
 
 fn attach_right_click(browser: &Rc<Browser>, view: &impl IsA<gtk::Widget>, map: ItemMap) {
 	let view_widget = view.as_ref().clone();
+	let middle = gtk::GestureClick::builder()
+		.button(gdk::BUTTON_MIDDLE)
+		.propagation_phase(gtk::PropagationPhase::Capture)
+		.build();
+	middle.connect_pressed(clone!(
+		#[weak]
+		browser,
+		#[weak]
+		view_widget,
+		#[strong]
+		map,
+		move |gesture, _, x, y| {
+			if let HitTarget::Item(i) = map.hit_test(&view_widget, x, y)
+				&& let Some((folder, info)) = browser.entry_at(i)
+				&& views::is_directory(&info)
+			{
+				gesture.set_state(gtk::EventSequenceState::Claimed);
+				browser.new_tab(folder);
+			}
+		}
+	));
+	view_widget.add_controller(middle);
 	let gesture = gtk::GestureClick::builder()
 		.button(gdk::BUTTON_SECONDARY)
 		.propagation_phase(gtk::PropagationPhase::Capture)

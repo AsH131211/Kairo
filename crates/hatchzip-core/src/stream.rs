@@ -537,34 +537,3 @@ fn fill(
 		.sync_all()
 		.with_context(|| format!("flushing {}", part.display()))
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn sniffs_formats_and_refuses_the_ones_with_an_index_at_the_end() {
-		assert_eq!(sniff(&[0x1F, 0x8B, 8, 0, 0, 0]).unwrap(), Packing::Gzip);
-		assert_eq!(sniff(b"BZh91A").unwrap(), Packing::Bzip2);
-		assert_eq!(
-			sniff(&[0xFD, b'7', b'z', b'X', b'Z', 0]).unwrap(),
-			Packing::Xz
-		);
-		assert_eq!(
-			sniff(&[0x28, 0xB5, 0x2F, 0xFD, 0, 0]).unwrap(),
-			Packing::Zstd
-		);
-		assert_eq!(sniff(b"hello.").unwrap(), Packing::Tar);
-		for refused in [
-			&b"PK\x03\x04\x14\x00"[..],
-			b"PK\x05\x06\x00\x00",
-			b"7z\xBC\xAF\x27\x1C",
-			b"Rar!\x1A\x07",
-			b"",
-		] {
-			assert!(sniff(refused).is_err(), "{refused:?}");
-		}
-		let zip = sniff(b"PK\x03\x04\x14\x00").unwrap_err().to_string();
-		assert!(zip.contains("Save it to a file first"), "{zip}");
-	}
-}

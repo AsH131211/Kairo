@@ -12,7 +12,7 @@ use kairo_fs::{ArchiveFormat, Job, Progress};
 
 #[cfg(feature = "hatchzip")]
 use super::hatchzip;
-use super::{Browser, desktop, open_with, properties, share, sudo};
+use super::{Browser, desktop, open_with, properties, queue, share, sudo};
 use crate::views;
 
 pub(super) fn menu() -> gio::Menu {
@@ -23,7 +23,14 @@ pub(super) fn menu() -> gio::Menu {
 			("New File", "new-file"),
 			("Rename…", "rename"),
 		][..],
-		&[("Undo", "undo")],
+		&[("Undo", "undo"), ("File Operations…", "queue")],
+		&[
+			("New Tab", "new-tab"),
+			("Reopen Closed Tab", "reopen-tab"),
+			("Move Tab to Other Pane", "move-tab"),
+			("Split View", "split-view"),
+			("Preferences…", "preferences"),
+		],
 		&[
 			("Gather Selected", "gather"),
 			("Copy Gathered Here", "place-gathered"),
@@ -46,6 +53,8 @@ pub(super) fn menu() -> gio::Menu {
 			("Show Hidden Files", "hidden"),
 			#[cfg(feature = "hatchzip")]
 			("Use HatchZip for Large Archives", "hatchzip-large"),
+			#[cfg(feature = "hatchzip")]
+			("Interrupted Extractions…", "interrupted"),
 			("Refresh", "refresh"),
 			("Properties", "properties"),
 		],
@@ -59,20 +68,57 @@ pub(super) fn menu() -> gio::Menu {
 	menu
 }
 
-enum FileWork {
+enum ExtractMode {
+	Here,
+	Subfolder,
+	Prompt,
+}
+pub(super) enum FileWork {
 	Local(Job),
 	Undo(Vec<kairo_fs::UndoChange>),
+	EmptyTrash(Vec<gio::File>),
+	RestoreTrash(Vec<gio::File>),
 	DeviceCopy {
 		sources: Vec<gio::File>,
 		folder: gio::File,
 	},
 }
 
+impl FileWork {
+	fn tracks_undo(&self) -> bool {
+		matches!(
+			self,
+			Self::Local(
+				Job::Create { .. }
+					| Job::Rename { .. }
+					| Job::Transfer { .. }
+					| Job::Duplicate { .. }
+					| Job::Trash(_)
+					| Job::Compress { .. }
+			)
+		)
+	}
+}
 impl Browser {
+	fn sync_toggle(&self, name: &str, state: bool) {
+		if let Some(peer) = self.peer.borrow().upgrade()
+			&& peer
+				.actions
+				.action_state(name)
+				.and_then(|v| v.get::<bool>())
+				!= Some(state)
+		{
+			peer.actions.change_action_state(name, &state.to_variant());
+			return;
+		}
+		if name == "hidden" {
+			self.save_preferences(|p| p.show_hidden = state)
+		} else {
+			self.save_preferences(|p| p.large = state)
+		}
+	}
 	pub(super) fn install_actions(
 		self: &Rc<Self>,
-		app: &adw::Application,
-		window: &adw::ApplicationWindow,
 		show_hidden: Rc<Cell<bool>>,
 		filter: &gtk::CustomFilter,
 	) {
@@ -86,7 +132,19 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&visit);
+		self.actions.add_action(&visit);
+
+		let remove_bookmark = gio::SimpleAction::new("remove-bookmark", Some(glib::VariantTy::STRING));
+		remove_bookmark.connect_activate(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			move |_, parameter| {
+				if let Some(uri) = parameter.and_then(glib::Variant::str) {
+					browser.change_bookmark(gio::File::for_uri(uri), false);
+				}
+			}
+		));
+		self.actions.add_action(&remove_bookmark);
 
 		let open_location = gio::SimpleAction::new("open-location-file", Some(glib::VariantTy::STRING));
 		open_location.connect_activate(clone!(
@@ -98,10 +156,12 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&open_location);
+		self.actions.add_action(&open_location);
 
-		let hidden = gio::SimpleAction::new_stateful("hidden", None, &false.to_variant());
+		let hidden = gio::SimpleAction::new_stateful("hidden", None, &show_hidden.get().to_variant());
 		hidden.connect_change_state(clone!(
+			#[weak(rename_to=browser)]
+			self,
 			#[weak]
 			filter,
 			move |action, state| {
@@ -109,15 +169,22 @@ impl Browser {
 					show_hidden.set(state);
 					action.set_state(&state.to_variant());
 					filter.changed(gtk::FilterChange::Different);
+					browser.sync_toggle("hidden", state);
+					if browser.search_results.active() {
+						browser.search_files(browser.search.text().trim(), state);
+					}
 				}
 			}
 		));
-		window.add_action(&hidden);
+		self.actions.add_action(&hidden);
 
 		#[cfg(feature = "hatchzip")]
 		{
-			let hatchzip_large =
-				gio::SimpleAction::new_stateful("hatchzip-large", None, &false.to_variant());
+			let hatchzip_large = gio::SimpleAction::new_stateful(
+				"hatchzip-large",
+				None,
+				&self.prefer_hatchzip.get().to_variant(),
+			);
 			hatchzip_large.connect_change_state(clone!(
 				#[weak(rename_to = browser)]
 				self,
@@ -125,10 +192,11 @@ impl Browser {
 					if let Some(state) = state.and_then(glib::Variant::get::<bool>) {
 						browser.prefer_hatchzip.set(state);
 						action.set_state(&state.to_variant());
+						browser.sync_toggle("hatchzip-large", state);
 					}
 				}
 			));
-			window.add_action(&hatchzip_large);
+			self.actions.add_action(&hatchzip_large);
 		}
 
 		let view_mode = gio::SimpleAction::new_stateful(
@@ -145,7 +213,7 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&view_mode);
+		self.actions.add_action(&view_mode);
 
 		let sort_by = gio::SimpleAction::new_stateful(
 			"sort-by",
@@ -169,7 +237,7 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&sort_by);
+		self.actions.add_action(&sort_by);
 
 		let sort_desc = gio::SimpleAction::new_stateful("sort-descending", None, &false.to_variant());
 		sort_desc.connect_change_state(clone!(
@@ -183,7 +251,7 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&sort_desc);
+		self.actions.add_action(&sort_desc);
 
 		let open_with_app = gio::SimpleAction::new("open-with-app", Some(glib::VariantTy::STRING));
 		open_with_app.connect_activate(clone!(
@@ -203,7 +271,7 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&open_with_app);
+		self.actions.add_action(&open_with_app);
 
 		let compress = gio::SimpleAction::new("compress", Some(glib::VariantTy::STRING));
 		compress.connect_activate(clone!(
@@ -217,7 +285,7 @@ impl Browser {
 				}
 			}
 		));
-		window.add_action(&compress);
+		self.actions.add_action(&compress);
 
 		for (name, handler) in [
 			(
@@ -231,6 +299,14 @@ impl Browser {
 				}
 			}),
 			("refresh", |browser| browser.refresh()),
+			("preferences", |browser| browser.show_preferences()),
+			("zoom-in", |browser| browser.zoom_by(16.0)),
+			("zoom-out", |browser| browser.zoom_by(-16.0)),
+			("zoom-reset", |browser| {
+				browser
+					.zoom
+					.set_value(f64::from(browser.preferences.get().icon_size));
+			}),
 			("undo", |browser| browser.undo_last()),
 			("home", |browser| {
 				browser.navigate(gio::File::for_path(glib::home_dir()), None)
@@ -243,17 +319,29 @@ impl Browser {
 					super::open_new(&app, folder);
 				}
 			}),
-			("close-window", |browser| {
-				if let Some(window) = browser.window.upgrade() {
-					window.close();
+			("queue", Browser::show_queue),
+			("close-window", Browser::close_tab),
+			("new-tab", |b| {
+				if let Some(f) = b.current() {
+					b.new_tab(f)
 				}
 			}),
+			("open-tab", |b| {
+				if let Some((f, _)) = b.selected_entries().first() {
+					b.new_tab(f.clone())
+				}
+			}),
+			("next-tab", Browser::cycle_tab),
+			("reopen-tab", Browser::reopen_tab),
+			("move-tab", Browser::move_tab),
+			("restore-trash", Browser::restore_selected),
 			("new-folder", |browser| browser.prompt_name(true, false)),
 			("new-file", |browser| browser.prompt_name(false, false)),
 			("rename", |browser| browser.prompt_name(false, true)),
 			("copy-to", |browser| browser.transfer(false)),
 			("move-to", |browser| browser.transfer(true)),
 			("trash", |browser| browser.trash()),
+			("empty-trash", |browser| browser.empty_trash()),
 			("delete-permanently", |browser| browser.delete_permanently()),
 			("bookmark", |browser| {
 				if let Some(folder) = browser.current() {
@@ -280,11 +368,21 @@ impl Browser {
 			("select-all", |browser| {
 				browser.selection.select_all();
 			}),
-			("extract-here", |browser| browser.extract_here()),
-			("extract-subfolder", |browser| browser.extract_subfolder()),
-			("extract-to", |browser| browser.extract_to_prompt()),
+			("extract-here", |browser| {
+				browser.extract_selection(ExtractMode::Here)
+			}),
+			("extract-subfolder", |browser| {
+				browser.extract_selection(ExtractMode::Subfolder)
+			}),
+			("extract-to", |browser| {
+				browser.extract_selection(ExtractMode::Prompt)
+			}),
 			#[cfg(feature = "hatchzip")]
 			("hatchzip-extract", |browser| browser.hatchzip_extract()),
+			#[cfg(feature = "hatchzip")]
+			("interrupted", hatchzip::interrupted),
+			#[cfg(feature = "hatchzip")]
+			("verify-archive", hatchzip::verify),
 			#[cfg(feature = "hatchzip")]
 			("hatchzip-restore", |browser| browser.hatchzip_restore()),
 			("compress-prompt", |browser| browser.compress_prompt()),
@@ -301,7 +399,7 @@ impl Browser {
 				self,
 				move |_, _| handler(&browser)
 			));
-			window.add_action(&action);
+			self.actions.add_action(&action);
 		}
 
 		let view = gio::SimpleAction::new("view", None);
@@ -313,22 +411,30 @@ impl Browser {
 				browser.set_view_mode(if details { "grid" } else { "details" });
 			}
 		));
-		window.add_action(&view);
+		self.actions.add_action(&view);
 
 		let find = gio::SimpleAction::new("find", None);
 		find.connect_activate(clone!(
 			#[weak(rename_to = browser)]
 			self,
-			move |_, _| browser.search.set_search_mode(true)
+			move |_, _| {
+				browser.search.grab_focus();
+			}
 		));
-		window.add_action(&find);
+		self.actions.add_action(&find);
+	}
 
+	pub(super) fn install_shortcuts(app: &adw::Application, window: &adw::ApplicationWindow) {
 		for (action, keys) in [
+			("win.split-view", &["F3"][..]),
 			("win.back", &["<Alt>Left"][..]),
 			("win.forward", &["<Alt>Right"]),
 			("win.up", &["<Alt>Up"]),
 			("win.home", &["<Alt>Home"]),
 			("win.new-window", &["<Ctrl>n"]),
+			("win.new-tab", &["<Ctrl>t"]),
+			("win.reopen-tab", &["<Ctrl><Shift>t"]),
+			("win.next-tab", &["<Ctrl>Tab"]),
 			("win.close-window", &["<Ctrl>w"]),
 			("win.refresh", &["F5", "<Ctrl>r"]),
 			("win.new-folder", &["<Ctrl><Shift>n"]),
@@ -337,6 +443,12 @@ impl Browser {
 			("win.find", &["<Ctrl>f"]),
 			("win.location", &["<Ctrl>l"]),
 			("win.open-terminal", &["<Ctrl><Alt>t"]),
+			(
+				"win.zoom-in",
+				&["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
+			),
+			("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
+			("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]),
 		] {
 			app.set_accels_for_action(action, keys);
 		}
@@ -393,9 +505,8 @@ impl Browser {
 			.toggle_view
 			.update_property(&[gtk::accessible::Property::Label(label)]);
 		if let Some(action) = self
-			.window
-			.upgrade()
-			.and_then(|window| window.lookup_action("view-mode"))
+			.actions
+			.lookup_action("view-mode")
 			.and_downcast::<gio::SimpleAction>()
 		{
 			action.set_state(&page.to_variant());
@@ -415,24 +526,77 @@ impl Browser {
 		}
 	}
 
-	fn location(self: &Rc<Self>) {
+	pub(super) fn install_address(self: &Rc<Self>, path: &gtk::Box) {
+		self.address.connect_activate(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			move |entry| {
+				let text = entry.text();
+				let value = text.as_str();
+				if value == "~" {
+					browser.open_location_file(gio::File::for_path(glib::home_dir()));
+				} else if value.starts_with('/') || value.starts_with("~/") || value.contains("://") {
+					browser.open_location_file(desktop::location_file(value));
+				} else {
+					browser.toast("Enter an absolute path or URI.");
+				}
+			}
+		));
+		let focus = gtk::EventControllerFocus::new();
+		focus.connect_leave(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			move |_| browser.path_mode.set_visible_child_name("breadcrumbs")
+		));
+		self.address.add_controller(focus);
+
+		let escape = gtk::ShortcutController::new();
+		escape.add_shortcut(gtk::Shortcut::new(
+			gtk::ShortcutTrigger::parse_string("Escape"),
+			Some(gtk::CallbackAction::new(clone!(
+				#[weak(rename_to = browser)]
+				self,
+				#[upgrade_or]
+				glib::Propagation::Proceed,
+				move |_, _| {
+					browser.path_mode.set_visible_child_name("breadcrumbs");
+					glib::Propagation::Stop
+				}
+			))),
+		));
+		self.address.add_controller(escape);
+		let click = gtk::GestureClick::builder().button(1).build();
+		click.connect_released(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			#[weak]
+			path,
+			move |_, _, x, y| {
+				let mut picked = path.pick(x, y, gtk::PickFlags::DEFAULT);
+				while let Some(widget) = picked {
+					if widget.is::<gtk::Button>() || widget.is::<gtk::MenuButton>() {
+						return;
+					}
+					if widget == *path.upcast_ref::<gtk::Widget>() {
+						browser.location();
+						return;
+					}
+					picked = widget.parent();
+				}
+			}
+		));
+		path.add_controller(click);
+	}
+
+	fn location(&self) {
 		let initial = self
 			.current()
 			.map(|folder| folder.parse_name())
 			.unwrap_or_default();
-		self.ask_text(
-			"Open Location",
-			"Folder path",
-			"Open",
-			&initial,
-			|browser, value| {
-				if value.starts_with('/') || value.starts_with("~/") || value.contains("://") {
-					browser.navigate(desktop::location_file(value), None);
-				} else {
-					browser.toast("Enter an absolute folder path or URI.");
-				}
-			},
-		);
+		self.address.set_text(&initial);
+		self.path_mode.set_visible_child_name("address");
+		self.address.grab_focus();
+		self.address.select_region(0, -1);
 	}
 
 	fn selected_paths(&self) -> Vec<PathBuf> {
@@ -626,89 +790,62 @@ impl Browser {
 		self.change_bookmark(folder, add);
 	}
 
-	fn extract_here(self: &Rc<Self>) {
-		let Some(dest) = self.current().and_then(|f| f.path()) else {
-			return;
-		};
-		let archives = self.selected_paths();
-		if archives.is_empty() {
-			return;
-		}
+	fn submit_extract(
+		self: &Rc<Self>,
+		mut archives: Vec<PathBuf>,
+		destination: PathBuf,
+		create_subfolder: bool,
+	) {
 		let total = archives.len();
-		if total == 1 {
-			self.submit(
-				Job::Extract {
-					archive: archives.into_iter().next().unwrap(),
-					destination: dest,
-					create_subfolder: false,
-				},
-				1,
-				"Extracting",
-			);
-		} else {
-			self.submit(
-				Job::ExtractAll {
-					archives,
-					destination: dest,
-				},
-				total,
-				"Extracting",
-			);
-		}
-	}
-
-	fn extract_subfolder(self: &Rc<Self>) {
-		let Some(folder) = self.current().and_then(|f| f.path()) else {
-			return;
-		};
-		let Some((file, info)) = self.selected_entries().into_iter().next() else {
-			return;
-		};
-		let Some(archive) = file.path() else {
-			return;
-		};
-		#[cfg(feature = "hatchzip")]
-		if self.prefer_hatchzip.get()
-			&& info.size().max(0) as u64 >= kairo_fs::HATCHZIP_LARGE_THRESHOLD
-			&& kairo_fs::is_hatchzip_archive(info.name().as_ref())
-		{
-			hatchzip::show_hatchzip_dialog(self, archive);
-			return;
-		}
-		let stem = kairo_fs::archive_stem(&info.display_name());
-		let destination = folder.join(stem);
-		self.submit(
+		let job = if total == 1 {
 			Job::Extract {
-				archive,
+				archive: archives.pop().unwrap(),
 				destination,
-				create_subfolder: true,
-			},
-			1,
-			"Extracting",
-		);
+				create_subfolder,
+			}
+		} else {
+			Job::ExtractAll {
+				archives,
+				destination,
+			}
+		};
+		self.submit(job, total, "Extracting");
 	}
-
-	fn extract_to_prompt(self: &Rc<Self>) {
+	fn extract_selection(self: &Rc<Self>, mode: ExtractMode) {
 		let Some(folder) = self.current().and_then(|f| f.path()) else {
 			return;
 		};
 		let selected = self.selected_entries();
-		#[cfg(feature = "hatchzip")]
-		if self.prefer_hatchzip.get()
-			&& selected.len() == 1
-			&& selected[0].1.size().max(0) as u64 >= kairo_fs::HATCHZIP_LARGE_THRESHOLD
-			&& kairo_fs::is_hatchzip_archive(selected[0].1.name().as_ref())
-			&& let Some(archive) = selected[0].0.path()
-		{
-			hatchzip::show_hatchzip_dialog(self, archive);
-			return;
-		}
-		let archives: Vec<PathBuf> = selected
+		let Some(archives) = selected
 			.iter()
-			.filter_map(|(file, _)| file.path())
-			.collect();
+			.map(|(f, _)| f.path())
+			.collect::<Option<Vec<_>>>()
+		else {
+			return;
+		};
 		if archives.is_empty() {
 			return;
+		}
+		#[cfg(feature = "hatchzip")]
+		if selected.len() == 1
+			&& self.prefer_hatchzip.get()
+			&& selected[0].1.size().max(0) as u64 >= self.preferences.get().threshold * 1024 * 1024
+			&& kairo_fs::is_hatchzip_archive(selected[0].1.name().as_ref())
+		{
+			let output = matches!(mode, ExtractMode::Here).then_some(folder);
+			hatchzip::show_hatchzip_dialog(self, archives[0].clone(), output);
+			return;
+		}
+		match mode {
+			ExtractMode::Here => return self.submit_extract(archives, folder, false),
+			ExtractMode::Subfolder => {
+				return self.submit_extract(
+					archives,
+					folder.join(kairo_fs::archive_stem(&selected[0].1.display_name())),
+					true,
+				);
+			}
+			ExtractMode::Prompt => {}
 		}
 		let initial = if selected.len() == 1 {
 			let stem = kairo_fs::archive_stem(&selected[0].1.display_name());
@@ -729,28 +866,8 @@ impl Browser {
 				let Some(destination) = desktop::location_file(value).path() else {
 					return;
 				};
-				if archives.len() == 1 {
-					let create_subfolder = !destination.exists();
-					browser.submit(
-						Job::Extract {
-							archive: archives.into_iter().next().unwrap(),
-							destination,
-							create_subfolder,
-						},
-						1,
-						"Extracting",
-					);
-				} else {
-					let total = archives.len();
-					browser.submit(
-						Job::ExtractAll {
-							archives,
-							destination,
-						},
-						total,
-						"Extracting",
-					);
-				}
+				let create = !destination.exists();
+				browser.submit_extract(archives, destination, create);
 			},
 		);
 	}
@@ -767,7 +884,7 @@ impl Browser {
 			self.toast("HatchZip supports local files only.");
 			return;
 		};
-		hatchzip::show_hatchzip_dialog(self, archive);
+		hatchzip::show_hatchzip_dialog(self, archive, None);
 	}
 
 	#[cfg(feature = "hatchzip")]
@@ -1096,6 +1213,43 @@ impl Browser {
 		));
 	}
 
+	fn empty_trash(self: &Rc<Self>) {
+		let Some(root) = self.current().filter(|folder| folder.uri() == "trash:///") else {
+			return;
+		};
+		let Some(window) = self.window.upgrade() else {
+			return;
+		};
+		let files: Vec<_> = self
+			.entries
+			.iter::<glib::BoxedAnyObject>()
+			.filter_map(Result::ok)
+			.map(|entry| root.child(entry.borrow::<views::Entry>().info.name()))
+			.collect();
+		if files.is_empty() {
+			return;
+		}
+
+		let dialog = adw::AlertDialog::builder()
+			.heading("Empty Trash?")
+			.body("All items currently in Trash will be permanently deleted.")
+			.build();
+		dialog.add_responses(&[("cancel", "Cancel"), ("empty", "Empty Trash")]);
+		dialog.set_response_appearance("empty", adw::ResponseAppearance::Destructive);
+		dialog.set_default_response(Some("cancel"));
+		dialog.set_close_response("cancel");
+		glib::spawn_future_local(clone!(
+			#[weak(rename_to = browser)]
+			self,
+			async move {
+				if dialog.choose_future(Some(&window)).await == "empty" {
+					let total = files.len();
+					browser.submit_work(FileWork::EmptyTrash(files), total, "Emptying Trash", |_| {});
+				}
+			}
+		));
+	}
+
 	fn delete_permanently(self: &Rc<Self>) {
 		let Some(window) = self.window.upgrade() else {
 			return;
@@ -1150,11 +1304,23 @@ impl Browser {
 		);
 	}
 
+	fn restore_selected(self: &Rc<Self>) {
+		let files: Vec<_> = self
+			.selected_entries()
+			.into_iter()
+			.map(|(f, _)| f)
+			.filter(|f| f.parent().is_some_and(|p| p.uri() == "trash:///"))
+			.collect();
+		let total = files.len();
+		if total > 0 {
+			self.submit_work(FileWork::RestoreTrash(files), total, "Restoring", |_| {});
+		}
+	}
 	fn undo_last(self: &Rc<Self>) {
 		if self.operation.borrow().is_some() {
 			return;
 		}
-		let changes = self.undo.borrow_mut().pop();
+		let changes = self.shared.undo.borrow_mut().pop();
 		if let Some(changes) = changes {
 			let total = changes.len();
 			self.submit_work(FileWork::Undo(changes), total, "Undoing", |_| {});
@@ -1168,24 +1334,79 @@ impl Browser {
 		label: &'static str,
 		on_result: impl FnOnce(bool) + 'static,
 	) {
-		if self.operation.borrow().is_some() {
-			self.toast("A file operation is already running.");
+		let waiting = self.operation.borrow().is_some()
+			|| !self.queue.borrow().is_empty()
+			|| queue::conflicts(&work);
+		if waiting
+			&& !matches!(
+				work,
+				FileWork::Local(
+					Job::Transfer { .. }
+						| Job::Duplicate { .. }
+						| Job::Compress { .. }
+						| Job::Extract { .. }
+						| Job::ExtractAll { .. }
+				) | FileWork::DeviceCopy { .. }
+			) {
+			if let FileWork::Undo(changes) = work {
+				self.shared.undo.borrow_mut().push(changes);
+			}
+			self.toast("Wait for the conflicting operation to finish.");
 			on_result(false);
 			return;
 		}
-
+		let record = queue::persist(&work, &queue::new_id()).unwrap_or_else(|e| {
+			self.toast(&format!("Recovery unavailable · {e}"));
+			None
+		});
+		if waiting {
+			self.enqueue(work, total, label, Box::new(on_result), record);
+			return;
+		}
+		self.start_work(work, total, label, Box::new(on_result), record);
+	}
+	pub(super) fn start_work(
+		self: &Rc<Self>,
+		work: FileWork,
+		total: usize,
+		label: &'static str,
+		on_result: Box<dyn FnOnce(bool)>,
+		record: Option<PathBuf>,
+	) {
 		let cancel = gio::Cancellable::new();
-		let progress = Arc::new(if matches!(work, FileWork::Local(_)) {
+		let mut tracks_undo = work.tracks_undo();
+		let emptied_trash = matches!(work, FileWork::EmptyTrash(_));
+		let removed = match &work {
+			FileWork::Local(Job::Delete(paths)) => paths.clone(),
+			#[cfg(feature = "hatchzip")]
+			FileWork::Local(Job::HatchzipExtract {
+				archive,
+				keep_archive: false,
+				..
+			}) => vec![archive.clone()],
+			_ => Vec::new(),
+		};
+		let mut progress = if tracks_undo {
 			Progress::with_undo()
 		} else {
 			Progress::default()
-		});
+		};
+		let conflicts = queue::resolver(&mut progress, cancel.clone());
+		let progress = Arc::new(progress);
+		self
+			.running
+			.replace(Some(queue::Running::new(&work, progress.clone())));
+		let undoing = matches!(work, FileWork::Undo(_));
 		self.operation.replace(Some(cancel.clone()));
+		if let Some(peer) = self.peer.borrow().upgrade() {
+			peer.update();
+		}
 		self.progress.set_fraction(0.0);
 		self.progress.set_text(Some(label));
 		self.progress.set_visible(true);
 		self.update();
 
+		let started = std::time::Instant::now();
 		let timer = glib::timeout_add_local(
 			Duration::from_millis(120),
 			clone!(
@@ -1196,7 +1417,11 @@ impl Browser {
 				#[upgrade_or]
 				glib::ControlFlow::Break,
 				move || {
-					let done = progress.completed.load(Ordering::Relaxed);
+					if let Ok(request) = conflicts.try_recv() {
+						queue::resolve(&browser, request);
+					}
+					let done =
+						progress.completed.load(Ordering::Relaxed) + progress.skipped.load(Ordering::Relaxed);
 					let bytes = progress.bytes.load(Ordering::Relaxed);
 					let total_bytes = progress.total_bytes.load(Ordering::Relaxed);
 					let partial = if total_bytes > 0 {
@@ -1207,9 +1432,23 @@ impl Browser {
 					browser
 						.progress
 						.set_fraction(((done as f64 + partial) / total as f64).min(1.0));
-					browser
-						.progress
-						.set_text(Some(&format!("{label} · {done}/{total}")));
+					let mut text = format!("{label} · {done}/{total}");
+					if let Some(path) = progress.entry.lock().unwrap().as_ref() {
+						let rate = (bytes.saturating_sub(progress.initial_bytes.load(Ordering::Relaxed)) as f64
+							/ started.elapsed().as_secs_f64()) as u64;
+						if rate > 0 {
+							text = format!(
+								"{}/s · {}s left · {}",
+								glib::format_size(rate),
+								total_bytes.saturating_sub(bytes) / rate,
+								path.display()
+							);
+						}
+					}
+					if progress.paused.load(Ordering::Relaxed) {
+						text = "Paused · Resume in File Operations".into();
+					}
+					browser.progress.set_text(Some(&text));
 					glib::ControlFlow::Continue
 				}
 			),
@@ -1227,6 +1466,14 @@ impl Browser {
 					),
 					FileWork::DeviceCopy { sources, folder } => (
 						kairo_fs::copy_files(sources, folder, cancel.clone(), progress.clone()).await,
+						None,
+					),
+					FileWork::RestoreTrash(files) => (
+						trash_items(files, cancel.clone(), progress.clone(), true).await,
+						None,
+					),
+					FileWork::EmptyTrash(files) => (
+						trash_items(files, cancel.clone(), progress.clone(), false).await,
 						None,
 					),
 					FileWork::Undo(changes) => {
@@ -1251,16 +1498,24 @@ impl Browser {
 				{
 					browser.progress.set_text(Some(label));
 					browser.progress.set_fraction(0.5);
+					tracks_undo = false;
 					outcome = session.run_job(job).await;
 				}
 
 				{
-					let mut history = browser.undo.borrow_mut();
+					let mut history = browser.shared.undo.borrow_mut();
+					if outcome.completed > 0 && (emptied_trash || !removed.is_empty()) {
+						let removed = &removed[..removed.len().min(outcome.completed as usize)];
+						history.retain_mut(|changes| {
+							changes.retain(|c| !c.removed_by(removed, emptied_trash && outcome.error.is_none()));
+							!changes.is_empty()
+						});
+					}
 					if let Some(remaining) = remaining_undo {
 						if !remaining.is_empty() {
 							history.push(remaining);
 						}
-					} else if outcome.completed > 0 {
+					} else if tracks_undo && outcome.completed > 0 {
 						let changes = progress.take_undo();
 						if changes.len() as u64 != outcome.completed {
 							history.clear();
@@ -1274,10 +1529,49 @@ impl Browser {
 					}
 				}
 
+				browser.running.take();
+				if let Some(path) = record {
+					if outcome.error.is_none() || cancel.is_cancelled() {
+						let _ = std::fs::remove_file(path);
+					} else {
+						browser.failed.borrow_mut().insert(path);
+					}
+				}
 				browser.operation.take();
 				browser.progress.set_visible(false);
 
-				on_result(outcome.error.is_none());
+				let skipped = progress.skipped.load(Ordering::Relaxed);
+				if skipped > 0 {
+					browser.toast(&format!("{skipped} skipped"));
+				}
+				on_result(
+					skipped == 0
+						&& outcome.error.is_none()
+						&& !matches!(outcome.notice, Some(kairo_fs::Notice::Paused)),
+				);
+				match outcome.notice {
+					Some(kairo_fs::Notice::Finished(msg)) => browser.toast(&msg),
+					Some(kairo_fs::Notice::Paused) => {
+						browser.toast("Extraction paused · Resume or restore from Interrupted Extractions");
+						browser.refresh_after_change();
+					}
+					None => {}
+				}
+				if let Some(peer) = browser.peer.borrow().upgrade() {
+					let same_folder = browser
+						.current()
+						.zip(peer.current())
+						.is_some_and(|(a, b)| a.equal(&b));
+					if outcome.completed > 0
+						&& (undoing || same_folder)
+						&& peer.toasts.is_mapped()
+						&& !peer.search_results.active()
+					{
+						peer.refresh_after_change();
+					} else {
+						peer.update();
+					}
+				}
 				if let Some(error) = outcome.error {
 					browser.toast(&format!(
 						"{} of {total} completed · {error}",
@@ -1285,13 +1579,74 @@ impl Browser {
 					));
 				}
 
-				if browser.loading.borrow().is_none() && outcome.completed > 0 {
-					browser.refresh();
-				} else {
-					browser.update();
+				if outcome.completed > 0 {
+					browser.refresh_after_change();
 				}
+				browser.update();
+				queue::wake();
 			}
 		));
+	}
+}
+
+async fn trash_items(
+	files: Vec<gio::File>,
+	cancel: gio::Cancellable,
+	progress: Arc<Progress>,
+	restore: bool,
+) -> kairo_fs::Outcome {
+	let worker_progress = progress.clone();
+	let result = gio::spawn_blocking(move || {
+		let mut first_error = None;
+		for file in files {
+			if cancel.is_cancelled() {
+				return Some("Trash operation cancelled.".into());
+			}
+			let result = if restore {
+				use std::os::unix::ffi::OsStrExt;
+				let info = match file.query_info(
+					"trash::orig-path",
+					gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+					Some(&cancel),
+				) {
+					Ok(i) => i,
+					Err(e) => return Some(e.to_string()),
+				};
+				let Some(path) = info.attribute_byte_string("trash::orig-path") else {
+					return Some("Original path is unavailable".into());
+				};
+				let path = Path::new(std::ffi::OsStr::from_bytes(path.as_bytes()));
+				if !path.is_absolute() {
+					return Some("Invalid original path".into());
+				}
+				file.move_(
+					&gio::File::for_path(path),
+					gio::FileCopyFlags::NOFOLLOW_SYMLINKS,
+					Some(&cancel),
+					None,
+				)
+			} else {
+				file.delete(Some(&cancel))
+			};
+			match result {
+				Ok(()) => {}
+				Err(error) if !restore && error.matches(gio::IOErrorEnum::NotFound) => {}
+				Err(error) => {
+					first_error.get_or_insert_with(|| error.to_string());
+					continue;
+				}
+			}
+			worker_progress.completed.fetch_add(1, Ordering::Relaxed);
+		}
+		first_error
+	})
+	.await;
+
+	kairo_fs::Outcome {
+		completed: progress.completed.load(Ordering::Relaxed),
+		error: result.unwrap_or_else(|_| Some("The Trash operation stopped unexpectedly.".into())),
+		notice: None,
+		permission_denied: false,
 	}
 }
 

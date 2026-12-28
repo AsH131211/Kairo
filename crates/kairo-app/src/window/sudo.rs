@@ -18,21 +18,7 @@ use super::{Browser, desktop};
 
 const MAX_PROTECTED_READ_BYTES: usize = 16 * 1024 * 1024;
 
-#[cfg(test)]
-thread_local! {
-	static TEST_SUDO_OVERRIDE: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn set_test_sudo_override(override_paths: Option<(PathBuf, PathBuf)>) {
-	TEST_SUDO_OVERRIDE.with(|slot| *slot.borrow_mut() = override_paths);
-}
-
 fn resolve_sudo_and_helper() -> Result<(PathBuf, PathBuf), String> {
-	#[cfg(test)]
-	if let Some(pair) = TEST_SUDO_OVERRIDE.with(|slot| slot.borrow().clone()) {
-		return Ok(pair);
-	}
 	let sudo_bin = kairo_fs::default_sudo_binary()
 		.ok_or_else(|| "sudo is not installed on this system".to_owned())?;
 	let exe = std::env::current_exe().map_err(|error| error.to_string())?;

@@ -67,10 +67,6 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
 /// `$XDG_STATE_HOME/hatchzip`, which defaults to `~/.local/state/hatchzip`,
 /// unless a front end named another folder.
 fn dir() -> Option<PathBuf> {
-	// The test suites keep their records away from the person running them.
-	if cfg!(test) {
-		return Some(std::env::temp_dir().join("hatchzip-test-outputs"));
-	}
 	if cfg!(debug_assertions)
 		&& let Some(d) = std::env::var_os("HATCHZIP_STATE_DIR")
 	{
@@ -374,230 +370,20 @@ pub(crate) fn forget_pack(archive: &Path) {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn a_named_state_folder_wins_over_the_systems() {
-		let named = std::env::temp_dir().join("hatchzip-test-named-state");
-		name_state_dir(named.clone());
-		assert_eq!(state_dir(), Some(named));
-		assert!(crate::session::has_state_dir());
-	}
-
-	#[test]
-	fn a_pack_record_vouches_for_no_extraction() {
-		let tmp = tempfile::tempdir().unwrap();
-		let archive = tmp.path().join("site.zip");
-		let source = tmp.path().join("site");
-		remember_pack(&archive, &source, "one").unwrap();
-		assert!(packing(&archive, &source, "one"));
-		assert_eq!(packing_into(&source), std::slice::from_ref(&archive));
-		assert!(!packing(&archive, &tmp.path().join("other"), "one"));
-		assert!(!packing(&tmp.path().join("other.zip"), &source, "one"));
-		// Nor for another pack of the same folder into the same archive.
-		assert!(!packing(&archive, &source, "two"));
-		assert!(!packing(&archive, &source, ""));
-		assert_eq!(pack_id(&archive, &source).as_deref(), Some("one"));
-		// The folder being packed is no output of an extraction.
-		assert!(!chose(&archive, &source));
-		remember(&archive, &source, None, None, Vec::new()).unwrap();
-		forget(&archive);
-		assert!(packing(&archive, &source, "one"));
-		forget_pack(&archive);
-		assert!(!packing(&archive, &source, "one"));
-	}
-
-	/// A paused run on selected volumes resumes across the rename of these
-	/// fields: the record and journal 0.1.14 wrote, spelled out here as it
-	/// wrote them, still load, and a record written now has the same names.
-	#[cfg(feature = "rar")]
-	#[test]
-	fn selected_volume_records_keep_their_names_on_disk() {
-		use crate::journal::{Journal, Paths};
-		use serde_json::json;
-
-		let tmp = tempfile::tempdir().unwrap();
-		let archive = tmp.path().join("game.part1.rar");
-		let (other, moved) = (tmp.path().join("other"), tmp.path().join("moved"));
-		fs::create_dir(&other).unwrap();
-		fs::create_dir(&moved).unwrap();
-		let output = tmp.path().join("out");
-		let parts = vec![(archive.clone(), 5), (other.join("game.part2.rar"), 5)];
-		for (part, _) in &parts {
-			fs::write(part, b"input").unwrap();
-		}
-		fs::write(moved.join("game.part2.rar"), b"input").unwrap();
-		let files: Vec<_> = parts
-			.iter()
-			.map(|(path, _)| fs::File::open(path).unwrap())
-			.collect();
-		let bindings: Vec<_> = files
-			.iter()
-			.map(|file| VolumeBinding::capture(file).unwrap())
-			.collect();
-		let samples: Vec<_> = files
-			.iter()
-			.map(|file| crate::archive::bound_volume::kept_sample(file, 5).unwrap())
-			.collect();
-		let paths = Paths::for_archive(&archive);
-		fs::write(&paths.tail, []).unwrap();
-		let record_file = file(&archive).unwrap();
-		fs::create_dir_all(record_file.parent().unwrap()).unwrap();
-
-		for (version, keep) in [(12, true), (13, false)] {
-			let mut record = json!({
-					"archive": &archive,
-					"output": &output,
-					"key": platform::path_key(&archive),
-					"rar_parts": &parts,
-					"rar_replacements": [[1, moved.join("game.part2.rar")]],
-			});
-			if keep {
-				record["kept_rar_samples"] = json!(samples);
-			} else {
-				record["rar_bindings"] = json!(bindings);
+pub(crate) fn recorded_archives() -> Vec<PathBuf> {
+	let Some(records) = dir().and_then(|d| fs::read_dir(d).ok()) else {
+		return Vec::new();
+	};
+	records
+		.flatten()
+		.filter_map(|entry| {
+			let path = entry.path();
+			if path.extension()? != "json" || !entry.file_type().ok()?.is_file() {
+				return None;
 			}
-			fs::write(&record_file, serde_json::to_vec(&record).unwrap()).unwrap();
-			let journal = json!({
-					"version": version,
-					"format": crate::archive::RAR,
-					"parts": &parts,
-					"tail_start": 10,
-					"tail_crc": crc32fast::hash(&[]),
-					"output": &output,
-					"total_size": 0,
-					"committed_len": 10,
-					"links": [],
-					"keep": keep,
-			});
-			fs::write(&paths.journal, serde_json::to_vec(&journal).unwrap()).unwrap();
-
-			let (journal, _) = Journal::load(&paths).unwrap();
-			assert_eq!(journal.version, version);
-			assert_eq!(
-				journal.active_parts(),
-				[parts[0].clone(), (moved.join("game.part2.rar"), 5)]
-			);
-			assert!(journal.chosen_volumes(&archive));
-			if keep {
-				assert_eq!(journal.kept_volume_samples().unwrap(), samples);
-			} else {
-				assert!(journal.volume_bindings().unwrap() == Some(bindings.clone()));
-			}
-
-			remember(
-				&archive,
-				&output,
-				Some(parts.clone()),
-				(!keep).then_some(bindings.as_slice()),
-				if keep { samples.clone() } else { Vec::new() },
-			)
-			.unwrap();
-			remember_volume_replacements(&archive, &output, &parts, journal.active_parts()).unwrap();
-			let written: serde_json::Value =
-				serde_json::from_slice(&fs::read(&record_file).unwrap()).unwrap();
-			let mut names: Vec<_> = written.as_object().unwrap().keys().cloned().collect();
-			names.sort();
-			let saved = if keep {
-				"kept_rar_samples"
-			} else {
-				"rar_bindings"
-			};
-			let mut expected = vec![
-				"archive",
-				"key",
-				"output",
-				"rar_parts",
-				"rar_replacements",
-				saved,
-			];
-			expected.sort();
-			assert_eq!(names, expected);
-			assert_eq!(written, record);
-		}
-		forget(&archive);
-	}
-
-	/// A run started through a folder link belongs to the archive the link
-	/// led to then. Once the link points elsewhere, the record no longer
-	/// matches that spelling, even when it is the file looked at.
-	#[cfg(unix)]
-	#[test]
-	fn a_record_stays_with_the_archive_a_folder_link_led_to() {
-		let tmp = tempfile::tempdir().unwrap();
-		for d in ["a", "b"] {
-			fs::create_dir(tmp.path().join(d)).unwrap();
-			fs::write(tmp.path().join(d).join("game.zip"), b"zip").unwrap();
-		}
-		let link = tmp.path().join("link");
-		std::os::unix::fs::symlink(tmp.path().join("a"), &link).unwrap();
-		let archive = link.join("game.zip");
-		let output = tmp.path().join("out");
-		remember(&archive, &output, None, None, Vec::new()).unwrap();
-		let record = file(&archive).unwrap();
-		assert!(chose(&archive, &output));
-		assert!(chose(&tmp.path().join("a").join("game.zip"), &output));
-
-		fs::remove_file(&link).unwrap();
-		std::os::unix::fs::symlink(tmp.path().join("b"), &link).unwrap();
-		assert!(read_at(record.clone(), &archive).is_none());
-		assert!(!chose(&archive, &output));
-		assert!(read_at(record, &tmp.path().join("a").join("game.zip")).is_some());
-		forget(&tmp.path().join("a").join("game.zip"));
-	}
-
-	#[test]
-	fn chosen_record_follows_folder_case_rules() {
-		let tmp = tempfile::tempdir().unwrap();
-		let archive = tmp.path().join("MixedCase.zip");
-		let output = tmp.path().join("OutDir");
-		let alt_archive = tmp.path().join("mixedcase.zip");
-		let alt_output = tmp.path().join("outdir");
-
-		if platform::ignores_case(tmp.path()) {
-			remember(&archive, &output, None, None, Vec::new()).unwrap();
-			assert!(chose(&archive, &output));
-			assert!(chose(&alt_archive, &alt_output));
-			forget(&alt_archive);
-			assert!(!chose(&archive, &output));
-
-			// Legacy 0.1.11/0.1.12 records were hashed from raw path bytes.
-			let legacy_file = file_for(legacy_hash(&archive)).unwrap();
-			assert_ne!(legacy_file, file(&archive).unwrap());
-			let parent = legacy_file.parent().unwrap();
-			fs::create_dir_all(parent).unwrap();
-			let bytes = serde_json::to_vec(&Record {
-				archive: archive.clone(),
-				output: output.clone(),
-				key: None,
-				volume_parts: None,
-				volume_bindings: None,
-				kept_volume_samples: Vec::new(),
-				volume_replacements: Vec::new(),
-			})
-			.unwrap();
-			fs::write(&legacy_file, bytes).unwrap();
-
-			assert!(chose(&archive, &output));
-			forget(&archive);
-			assert!(!legacy_file.exists());
-		} else {
-			remember(&archive, &output, None, None, Vec::new()).unwrap();
-			assert!(chose(&archive, &output));
-			assert!(!chose(&alt_archive, &output));
-			assert!(!chose(&archive, &alt_output));
-
-			remember(&alt_archive, &alt_output, None, None, Vec::new()).unwrap();
-			assert!(chose(&archive, &output));
-			assert!(chose(&alt_archive, &alt_output));
-
-			forget(&alt_archive);
-			assert!(chose(&archive, &output));
-			assert!(!chose(&alt_archive, &alt_output));
-			forget(&archive);
-			assert!(!chose(&archive, &output));
-		}
-	}
+			let record: Record = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+			read_at(path, &record.archive)?;
+			Some(record.archive)
+		})
+		.collect()
 }

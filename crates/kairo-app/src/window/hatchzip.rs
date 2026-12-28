@@ -6,7 +6,11 @@ use kairo_fs::{HatchzipInspectError, HatchzipPlan, Job};
 
 use super::Browser;
 
-pub(super) fn show_hatchzip_dialog(browser: &Rc<Browser>, archive: PathBuf) {
+pub(super) fn show_hatchzip_dialog(
+	browser: &Rc<Browser>,
+	archive: PathBuf,
+	output: Option<PathBuf>,
+) {
 	let Some(window) = browser.window.upgrade() else {
 		return;
 	};
@@ -47,7 +51,14 @@ pub(super) fn show_hatchzip_dialog(browser: &Rc<Browser>, archive: PathBuf) {
 
 	dialog.present(Some(&window));
 
-	let password_state: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+	let password_state: Rc<RefCell<Option<kairo_fs::ArchivePassword>>> = Rc::new(RefCell::new(None));
+	dialog.connect_closed(clone!(
+		#[strong]
+		password_state,
+		move |_| {
+			password_state.borrow_mut().take();
+		}
+	));
 	load_plan(
 		browser,
 		&dialog,
@@ -55,7 +66,7 @@ pub(super) fn show_hatchzip_dialog(browser: &Rc<Browser>, archive: PathBuf) {
 		&groups,
 		&extract_btn,
 		archive,
-		None,
+		output,
 		password_state,
 	);
 }
@@ -69,7 +80,7 @@ fn load_plan(
 	extract_btn: &gtk::Button,
 	archive: PathBuf,
 	custom_output: Option<PathBuf>,
-	password_state: Rc<RefCell<Option<String>>>,
+	password_state: Rc<RefCell<Option<kairo_fs::ArchivePassword>>>,
 ) {
 	clear_page(page, groups);
 	extract_btn.set_sensitive(false);
@@ -170,7 +181,7 @@ fn render_password_prompt(
 	extract_btn: &gtk::Button,
 	archive: PathBuf,
 	custom_output: Option<PathBuf>,
-	password_state: Rc<RefCell<Option<String>>>,
+	password_state: Rc<RefCell<Option<kairo_fs::ArchivePassword>>>,
 	wrong: bool,
 ) {
 	let group = adw::PreferencesGroup::builder()
@@ -224,7 +235,8 @@ fn render_password_prompt(
 			if text.is_empty() {
 				return;
 			}
-			*password_state.borrow_mut() = Some(text);
+			*password_state.borrow_mut() = Some(text.into());
+			entry.set_text("");
 			load_plan(
 				&browser,
 				&dialog,
@@ -259,9 +271,15 @@ fn render_plan(
 	extract_btn: &gtk::Button,
 	archive: PathBuf,
 	plan: HatchzipPlan,
-	password_state: Rc<RefCell<Option<String>>>,
+	password_state: Rc<RefCell<Option<kairo_fs::ArchivePassword>>>,
 ) {
-	extract_btn.set_label(if plan.resuming { "Resume" } else { "Extract" });
+	extract_btn.set_label(if plan.finalizing {
+		"Finish"
+	} else if plan.resuming {
+		"Resume"
+	} else {
+		"Extract"
+	});
 
 	let info_group = adw::PreferencesGroup::builder().title("Archive").build();
 	let archive_row = adw::ActionRow::builder()
@@ -273,12 +291,34 @@ fn render_plan(
 		))
 		.build();
 	archive_row.add_prefix(&gtk::Image::from_icon_name("package-x-generic-symbolic"));
+	if !plan.resuming && password_state.borrow().is_some() {
+		let verify = gtk::Button::with_label("Verify Archive");
+		verify.set_valign(gtk::Align::Center);
+		verify.connect_clicked(clone!(
+			#[weak]
+			browser,
+			#[strong]
+			archive,
+			#[strong]
+			password_state,
+			#[weak]
+			dialog,
+			move |_| {
+				let password = password_state.borrow_mut().take();
+				dialog.close();
+				verify_path(&browser, archive.clone(), password);
+			}
+		));
+		archive_row.add_suffix(&verify);
+	}
 	info_group.add(&archive_row);
 
 	if plan.resuming {
 		let resume_row = adw::ActionRow::builder()
 			.title("Interrupted extraction found")
-			.subtitle(if plan.keep_locked {
+			.subtitle(if plan.finalizing {
+				"All entries extracted. Finish pending links and archive cleanup."
+			} else if plan.keep_locked {
 				"Started with Keep Archive enabled"
 			} else {
 				"Started in In-Place mode — resume or restore back to an archive"
@@ -318,7 +358,9 @@ fn render_plan(
 				));
 			}
 		));
-		resume_row.add_suffix(&restore_btn);
+		if !plan.finalizing {
+			resume_row.add_suffix(&restore_btn);
+		}
 		info_group.add(&resume_row);
 	}
 	page_add_group(page, groups, info_group);
@@ -393,6 +435,7 @@ fn render_plan(
 	space_group.add(&needed_row);
 	space_group.add(&after_row);
 	space_group.add(&status_row);
+	space_group.set_visible(!plan.finalizing);
 	page_add_group(page, groups, space_group);
 
 	let update_space_ui = Rc::new(clone!(
@@ -413,6 +456,10 @@ fn render_plan(
 		#[strong]
 		plan,
 		move || {
+			if plan.finalizing {
+				extract_btn.set_sensitive(true);
+				return;
+			}
 			let in_place = in_place_switch.is_active();
 			let needed = if in_place {
 				plan.needed_in_place
@@ -542,7 +589,7 @@ fn render_plan(
 			let destination = plan.output.clone();
 			let keep_archive = !in_place_switch.is_active();
 			let replace_existing = replace_switch.is_active();
-			let password = password_state.borrow().clone();
+			let password = password_state.borrow_mut().take();
 			dialog.close();
 			browser.submit(
 				Job::HatchzipExtract {
@@ -555,6 +602,7 @@ fn render_plan(
 				1,
 				"Extracting (HatchZip)",
 			);
+			show_progress(&browser);
 		}
 	));
 	extract_handler.replace(Some(handler));
@@ -581,4 +629,138 @@ fn clear_page(page: &adw::PreferencesPage, groups: &Rc<RefCell<Vec<adw::Preferen
 	for group in groups.borrow_mut().drain(..) {
 		page.remove(&group);
 	}
+}
+
+pub(super) fn interrupted(browser: &Rc<Browser>) {
+	glib::spawn_future_local(clone!(
+		#[weak]
+		browser,
+		async move {
+			let Ok(paths) = gio::spawn_blocking(kairo_fs::interrupted_archives).await else {
+				browser.toast("Could not read extraction records");
+				return;
+			};
+			if paths.is_empty() {
+				browser.toast("No interrupted extractions found");
+				return;
+			}
+			let Some(window) = browser.window.upgrade() else {
+				return;
+			};
+			let dialog = adw::Dialog::builder()
+				.title("Interrupted Extractions")
+				.content_width(480)
+				.content_height(360)
+				.build();
+			let toolbar = adw::ToolbarView::new();
+			toolbar.add_top_bar(&adw::HeaderBar::new());
+			let list = gtk::Box::new(gtk::Orientation::Vertical, 6);
+			for path in paths {
+				let button = gtk::Button::with_label(&path.display().to_string());
+				button.connect_clicked(clone!(
+					#[weak]
+					browser,
+					#[weak]
+					dialog,
+					move |_| {
+						dialog.close();
+						show_hatchzip_dialog(&browser, path.clone(), None);
+					}
+				));
+				list.append(&button);
+			}
+			toolbar.set_content(Some(&super::scroller(&list)));
+			dialog.set_child(Some(&toolbar));
+			dialog.present(Some(&window));
+		}
+	));
+}
+
+pub(super) fn verify(browser: &Rc<Browser>) {
+	let Some(path) = browser
+		.selected_entries()
+		.first()
+		.and_then(|(f, _)| f.path())
+	else {
+		return;
+	};
+	verify_path(browser, path, None);
+}
+fn verify_path(browser: &Rc<Browser>, path: PathBuf, password: Option<kairo_fs::ArchivePassword>) {
+	browser.toast("Verifying archive…");
+	glib::spawn_future_local(clone!(
+		#[weak]
+		browser,
+		async move {
+			match gio::spawn_blocking(move || kairo_fs::verify_archive(&path, password.as_deref())).await
+			{
+				Ok(Ok(msg)) => browser.toast(&msg),
+				Ok(Err(e)) => browser.toast(&format!("Verification failed · {e}")),
+				Err(_) => browser.toast("Verification stopped unexpectedly"),
+			}
+		}
+	));
+}
+
+fn show_progress(browser: &Rc<Browser>) {
+	let Some(window) = browser.window.upgrade() else {
+		return;
+	};
+	let Some(cancel) = browser.operation.borrow().clone() else {
+		return;
+	};
+	let dialog = adw::Dialog::builder()
+		.title("Extracting with HatchZip")
+		.content_width(440)
+		.build();
+	let toolbar = adw::ToolbarView::new();
+	toolbar.add_top_bar(&adw::HeaderBar::new());
+	let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
+	body.set_margin_start(20);
+	body.set_margin_end(20);
+	body.set_margin_top(12);
+	body.set_margin_bottom(20);
+	let label = gtk::Label::new(None);
+	label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+	let bar = gtk::ProgressBar::new();
+	browser
+		.progress
+		.bind_property("fraction", &bar, "fraction")
+		.sync_create()
+		.build();
+	browser
+		.progress
+		.bind_property("text", &label, "label")
+		.sync_create()
+		.build();
+	let pause = gtk::Button::with_label("Pause");
+	pause.connect_clicked(move |b| {
+		b.set_sensitive(false);
+		cancel.cancel();
+	});
+	body.append(&label);
+	body.append(&bar);
+	body.append(&pause);
+	toolbar.set_content(Some(&body));
+	dialog.set_child(Some(&toolbar));
+	let id = browser.progress.connect_visible_notify(clone!(
+		#[weak]
+		dialog,
+		move |p| {
+			if !p.is_visible() {
+				dialog.close();
+			}
+		}
+	));
+	let id = RefCell::new(Some(id));
+	dialog.connect_closed(clone!(
+		#[weak]
+		browser,
+		move |_| {
+			if let Some(id) = id.take() {
+				browser.progress.disconnect(id);
+			}
+		}
+	));
+	dialog.present(Some(&window));
 }

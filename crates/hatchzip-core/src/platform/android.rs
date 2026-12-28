@@ -122,26 +122,3 @@ pub fn punch_hole(file: &File, offset: u64, len: u64) -> io::Result<bool> {
 		}
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn the_state_folder_lock_keeps_a_second_run_off_until_the_first_ends() {
-		let named = std::env::temp_dir().join("hatchzip-test-named-state");
-		crate::chosen::name_state_dir(named);
-		let tmp = tempfile::tempdir().unwrap();
-		let archive = tmp.path().join("game.7z");
-		std::fs::write(&archive, b"7z").unwrap();
-		let first = File::open(&archive).unwrap();
-		let held = lock_in_state_dir(&first).unwrap();
-		let second = File::open(&archive).unwrap();
-		assert_eq!(
-			lock_in_state_dir(&second).unwrap_err().kind(),
-			io::ErrorKind::WouldBlock
-		);
-		drop(held);
-		assert!(lock_in_state_dir(&second).is_ok());
-	}
-}

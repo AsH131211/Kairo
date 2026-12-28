@@ -1,0 +1,17 @@
+FROM docker.io/library/ubuntu:24.04
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl desktop-file-utils file \
+        libadwaita-1-dev libgdk-pixbuf2.0-bin libgirepository1.0-dev \
+        libgtk-4-dev liblzma-dev librsvg2-bin librsvg2-dev \
+        patchelf pkg-config python3 squashfs-tools xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.98.0 \
+    && rm /tmp/rustup-init.sh
+
+ENV PATH="/root/.cargo/bin:${PATH}"
+WORKDIR /project
+ENTRYPOINT ["bash", "packaging/linux/build.sh"]

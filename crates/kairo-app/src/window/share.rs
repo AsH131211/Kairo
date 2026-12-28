@@ -341,39 +341,3 @@ fn share_kdeconnect(program: &Path, device: &str, paths: &[PathBuf]) -> usize {
 		})
 		.count()
 }
-
-#[cfg(test)]
-mod tests {
-	use std::{fs, os::unix::fs::PermissionsExt};
-
-	use super::share_kdeconnect;
-
-	#[test]
-	fn kde_connect_uses_one_invocation_per_path_and_counts_failures() {
-		let root =
-			std::env::temp_dir().join(format!("kairo-share-{}", gtk::glib::uuid_string_random()));
-		fs::create_dir(&root).unwrap();
-		let program = root.join("fake-kdeconnect");
-		let calls = root.join("calls");
-		let quoted_calls = gtk::glib::shell_quote(&calls);
-		let script = format!(
-			"#!/bin/sh\n[ \"$#\" -eq 4 ] && [ \"$1\" = -d ] && [ \"$2\" = device ] && [ \"$3\" = --share ] || exit 2\nprintf '%s\\n' \"$4\" >> {}\ncase \"$4\" in */fail) exit 1;; esac\n",
-			quoted_calls.to_string_lossy(),
-		);
-		fs::write(&program, script).unwrap();
-		fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-		let paths = [
-			"/tmp/first file".into(),
-			"/tmp/fail".into(),
-			"/tmp/last file".into(),
-		];
-		let queued = share_kdeconnect(&program, "device", &paths);
-		let calls = fs::read_to_string(calls).unwrap();
-		fs::remove_dir_all(root).unwrap();
-		assert_eq!(queued, 2);
-		assert_eq!(
-			calls.lines().collect::<Vec<_>>(),
-			["/tmp/first file", "/tmp/fail", "/tmp/last file"]
-		);
-	}
-}

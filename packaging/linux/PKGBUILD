@@ -1,0 +1,37 @@
+# Maintainer: AsH131211 <aswanth.ash1312@gmail.com>
+pkgname=kairo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native GTK4 file manager'
+arch=('x86_64')
+url='https://github.com/AsH131211/Kairo'
+license=('MIT')
+depends=('adwaita-icon-theme' 'gcc-libs' 'glib2' 'glibc' 'gtk4' 'hicolor-icon-theme' 'libadwaita>=1.5' 'libarchive')
+makedepends=('cargo' 'python')
+optdepends=('gvfs: Trash and removable drives' 'gvfs-mtp: Android devices' 'sudo: administrator actions')
+# rust-lld links the C archive built by zstd-sys and cannot read GCC LTO objects.
+options=('!lto')
+
+pkgver() {
+  cd "$startdir/../.."
+  cargo metadata --locked --no-deps --format-version 1 |
+    python -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "kairo").replace("-", "_"))'
+}
+
+build() {
+  cd "$startdir/../.."
+  export CFLAGS="$CFLAGS -march=x86-64 -mtune=generic"
+  export RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64"
+  cargo build --release --locked -p kairo --target-dir "$srcdir/target"
+  cp packaging/linux/kairo-128.png "$srcdir/kairo.png"
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "$srcdir/target/release/kairo" "$pkgdir/usr/bin/kairo"
+  install -Dm644 packaging/linux/Kairo.desktop "$pkgdir/usr/share/applications/Kairo.desktop"
+  install -Dm644 "$srcdir/kairo.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/kairo.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/kairo/LICENSE"
+  install -Dm644 crates/hatchzip-core/LICENSE-MIT "$pkgdir/usr/share/licenses/kairo/HatchZip-MIT"
+  install -Dm644 crates/hatchzip-core/LICENSE-APACHE "$pkgdir/usr/share/licenses/kairo/HatchZip-Apache-2.0"
+}

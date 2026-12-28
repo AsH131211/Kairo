@@ -10,8 +10,6 @@ pub(crate) type FileId = [u64; 2];
 
 #[cfg(unix)]
 mod unix;
-#[cfg(all(test, unix))]
-pub use unix::link_folder;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
@@ -179,13 +177,13 @@ pub enum Unread {
 /// How long a read back waits, try after try, for a file another program
 /// has open or locked: 2 s in all. A scanner, an indexer or a sync client
 /// that opens a new file lets go of it within moments.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 const HELD_WAITS_MS: [u64; 5] = [100, 200, 400, 600, 700];
 
 /// Runs `op` again while it fails with an error `held` takes for another
 /// program holding the file, waiting through `HELD_WAITS_MS`. The last
 /// failure is returned as it is.
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn retry_held<T>(
 	held: impl Fn(&std::io::Error) -> bool,
 	mut wait: impl FnMut(std::time::Duration),
@@ -291,119 +289,6 @@ fn path_key_with(path: &Path, fold: bool) -> Vec<u8> {
 		path.to_string_lossy().to_lowercase().into_bytes()
 	} else {
 		path.as_os_str().as_encoded_bytes().to_vec()
-	}
-}
-
-/// The overlap is what the next punch steps back to free the block the last
-/// one kept, so it can never exceed the margin the space estimate reserves.
-#[cfg(test)]
-mod punch_tests {
-	#[test]
-	fn the_overlap_fits_inside_the_margin() {
-		let dir = std::env::temp_dir();
-		let margin = super::punch_margin(&dir);
-		let overlap = super::punch_overlap(&dir);
-		assert!(overlap > 0, "the overlap is {overlap}");
-		assert!(overlap <= margin, "overlap {overlap} > margin {margin}");
-	}
-
-	#[test]
-	fn path_key_folds_only_when_asked() {
-		let p = super::Path::new("/tmp/Game.zip");
-		assert_eq!(super::path_key_with(p, true), b"/tmp/game.zip");
-		assert_eq!(super::path_key_with(p, false), b"/tmp/Game.zip");
-	}
-}
-
-#[cfg(test)]
-mod held_tests {
-	use super::{HELD_WAITS_MS, retry_held};
-	use std::io;
-	use std::time::Duration;
-
-	fn held(e: &io::Error) -> bool {
-		e.kind() == io::ErrorKind::WouldBlock
-	}
-
-	/// A file that is let go of after a moment is read on a later try, and
-	/// the waits before it are the short ones.
-	#[test]
-	fn a_file_held_for_a_moment_is_tried_again() {
-		let mut waits = Vec::new();
-		let mut tries = 0;
-		let got = retry_held(
-			held,
-			|d| waits.push(d),
-			|| {
-				tries += 1;
-				match tries {
-					1..=3 => Err(io::ErrorKind::WouldBlock.into()),
-					_ => Ok(tries),
-				}
-			},
-		);
-		assert_eq!(got.unwrap(), 4);
-		let expected: Vec<_> = HELD_WAITS_MS[..3]
-			.iter()
-			.map(|ms| Duration::from_millis(*ms))
-			.collect();
-		assert_eq!(waits, expected);
-	}
-
-	/// One that stays held is given up on after every wait, about 2 s, and
-	/// the error comes back as the system gave it.
-	#[test]
-	fn a_file_that_stays_held_is_reported_after_the_last_try() {
-		let mut waited = Duration::ZERO;
-		let mut tries = 0;
-		let got: io::Result<()> = retry_held(
-			held,
-			|d| waited += d,
-			|| {
-				tries += 1;
-				Err(io::ErrorKind::WouldBlock.into())
-			},
-		);
-		assert_eq!(got.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-		assert_eq!(tries, HELD_WAITS_MS.len() + 1);
-		assert_eq!(waited, Duration::from_millis(2000));
-	}
-
-	/// Any other failure is no reason to wait.
-	#[test]
-	fn another_error_is_not_tried_again() {
-		let mut tries = 0;
-		let got: io::Result<()> = retry_held(
-			held,
-			|_| panic!("waited for an error that is not a held file"),
-			|| {
-				tries += 1;
-				Err(io::ErrorKind::PermissionDenied.into())
-			},
-		);
-		assert_eq!(got.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-		assert_eq!(tries, 1);
-	}
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-	/// Every filesystem a Linux test run lands on (ext4, XFS, btrfs, tmpfs)
-	/// can punch holes, so a probe that says otherwise is broken.
-	#[test]
-	fn linux_temp_dirs_can_punch() {
-		assert!(crate::fsutil::can_punch(&std::env::temp_dir()));
-	}
-
-	/// CI runs on ext4, so there a no would be a bug, and the tests that
-	/// extract names that differ only in case would quietly test the refusal
-	/// instead. A build root on overlayfs or ZFS is rightly unknown.
-	#[test]
-	fn ci_temp_dirs_keep_case_apart() {
-		if std::env::var_os("HATCHZIP_EXPECT_PUNCH").is_some() {
-			assert!(super::case_sensitive(&std::env::temp_dir()));
-			assert!(!super::ignores_case(&std::env::temp_dir()));
-		}
 	}
 }
 

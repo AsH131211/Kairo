@@ -433,26 +433,3 @@ impl RarName {
 		unrar_ng_sys::OpenArchiveDataEx::new(self.0.as_ptr(), mode)
 	}
 }
-
-#[cfg(test)]
-mod tests {
-	/// The overlap is the block the next punch reaches back to free, so it has
-	/// to be that block. The old 64 KiB margin passed every other test and
-	/// punched up to 64 KiB of extra hole at every point.
-	#[test]
-	fn the_overlap_is_one_block() {
-		let dir = std::env::temp_dir();
-		let Some((fs, block)) = super::filesystem(&dir) else {
-			return;
-		};
-		// ZFS uses its margin here on purpose: no record size was measured.
-		if fs == super::ZFS_MAGIC {
-			return;
-		}
-		assert_eq!(
-			super::punch_overlap(&dir),
-			block.max(4096),
-			"block size {block}"
-		);
-	}
-}

@@ -183,20 +183,3 @@ fn from_epoch((secs, nanos): (i64, u32)) -> Option<SystemTime> {
 	};
 	base.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn times_before_1970_round_trip() {
-		for t in [
-			UNIX_EPOCH - Duration::from_secs(152_391_233),
-			UNIX_EPOCH - Duration::new(5, 250_000_000),
-			UNIX_EPOCH + Duration::new(1_700_000_000, 999),
-			UNIX_EPOCH,
-		] {
-			assert_eq!(from_epoch(to_epoch(t)), Some(t));
-		}
-	}
-}

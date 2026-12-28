@@ -7,10 +7,11 @@ license.workspace = true
 
 [features]
 default = ["hatchzip"]
+rar = ["hatchzip", "kairo-fs/rar"]
 hatchzip = ["kairo-fs/hatchzip"]
 
 [dependencies]
 adw = { package = "libadwaita", version = "0.8", features = ["v1_5"] }
 gio.workspace = true
 gtk = { package = "gtk4", version = "0.10", features = ["v4_8"] }
-kairo-fs = { path = "../kairo-fs" }
+kairo-fs = { path = "../kairo-fs", default-features = false }
