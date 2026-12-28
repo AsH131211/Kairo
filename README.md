@@ -4,6 +4,20 @@
 
 Kairo is a Linux file manager built with Rust, GTK4 and libadwaita. Browse two folders side by side, queue copies, and extract large archives even when space is tight.
 
+## Download Kairo 0.1.0
+
+Linux · x86-64
+
+| System | Download |
+| --- | --- |
+| Arch Linux | [kairo-0.1.0-1-x86_64.pkg.tar.zst](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/kairo-0.1.0-1-x86_64.pkg.tar.zst) |
+| Ubuntu 24.04+ / Debian 13+ | [Kairo_0.1.0_amd64.deb](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/Kairo_0.1.0_amd64.deb) |
+| Fedora | [Kairo-0.1.0-1.x86_64.rpm](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/Kairo-0.1.0-1.x86_64.rpm) |
+| Portable Linux | [Kairo_0.1.0_amd64.AppImage](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/Kairo_0.1.0_amd64.AppImage) |
+| Source code | [Kairo-0.1.0-source.zip](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/Kairo-0.1.0-source.zip) |
+
+[SHA-256 checksums](https://raw.githubusercontent.com/AsH131211/Kairo/downloads/v0.1.0/SHA256SUMS) · [Installation instructions](https://github.com/AsH131211/Kairo#installation)
+
 ## Working with files
 
 - Open tabs in either pane, switch between grid and details views, and drag files between folders.
